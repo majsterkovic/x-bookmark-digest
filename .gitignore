@@ -1,0 +1,19 @@
+# Secrets and local state: never commit these
+.env
+*.env
+!.env.example
+secrets*.txt
+*.enc.yaml.dec
+*.db
+*.sqlite
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
