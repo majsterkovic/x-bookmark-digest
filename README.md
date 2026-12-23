@@ -8,7 +8,7 @@ You save posts "for later" and never go back. This tool syncs your own X bookmar
 - **CLI & scripts** (`xbd`) with a stable, versioned `--json` contract.
 - **Optional automated digests** (v0.2: cron, Docker) with any configurable OpenAI-compatible LLM and at-least-once chunked delivery to Telegram, a file, or stdout.
 
-> **Status: design phase (spec rev. 3, ready for Stage 0 API probe).** Nothing is implemented yet.
+> **Status: design phase (Stage 0 X API probe verified; ready for v0.1 implementation).** Nothing is implemented yet.
 > See [`docs/PLAN.md`](docs/PLAN.md) for the roadmap and
 > [`docs/superpowers/specs/2026-11-30-x-bookmark-digest-design.md`](docs/superpowers/specs/2026-11-30-x-bookmark-digest-design.md) for the full specification.
 
