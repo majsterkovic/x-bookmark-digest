@@ -1,26 +1,23 @@
 # x-bookmark-digest
 
-Digest of your X (Twitter) bookmarks, delivered where you read.
+Universal, bring-your-own-key (BYOK) X (Twitter) bookmarks archive, full-text search engine, MCP server, and optional LLM digest pipeline.
 
-You save posts "for later" and never go back. This tool reads your new
-bookmarks, summarises each one with an LLM, and produces a single digest, so a
-bookmark becomes something you actually read.
+You save posts "for later" and never go back. This tool syncs your own X bookmarks into a local SQLite + FTS5 archive using the official pay-per-use X API, with cost controls (small initial page, read budgets, gap-free incremental sync), so you can read, search, and reuse them anywhere:
 
-> **Status: design phase.** Nothing is implemented yet.
-> See [`docs/PLAN.md`](docs/PLAN.md) for the plan and
-> [`docs/superpowers/specs/`](docs/superpowers/specs/) for the core design.
+- **AI agents & assistants** via a built-in **MCP server** (`xbd mcp`, strictly read-only by default — works with Claude Desktop, Claude Code, Hermes Agent, Cursor, etc., with no extra LLM key required).
+- **CLI & scripts** (`xbd`) with a stable, versioned `--json` contract.
+- **Optional automated digests** (v0.2: cron, Docker) with any configurable OpenAI-compatible LLM and at-least-once chunked delivery to Telegram, a file, or stdout.
 
-## Planned shape
+> **Status: design phase (spec rev. 3, ready for Stage 0 API probe).** Nothing is implemented yet.
+> See [`docs/PLAN.md`](docs/PLAN.md) for the roadmap and
+> [`docs/superpowers/specs/2026-11-30-x-bookmark-digest-design.md`](docs/superpowers/specs/2026-11-30-x-bookmark-digest-design.md) for the full specification.
 
-A **core** library with a CLI (`xbd`) and a stable JSON contract:
+## Architecture
 
-- reads your own bookmarks through the official X API (pay-per-use, owned reads),
-- summarises with any OpenAI-compatible endpoint (the LLM gets text only and has no tools),
-- delivers to Telegram, a file, or stdout,
-- idempotent and resumable: each bookmark appears in exactly one delivered digest.
+Two decoupled layers — install once, provide only the keys you actually use:
 
-Thin wrappers on top of the core come later: a Claude skill, a Hermes Agent
-plugin, and a standalone Docker service.
+1. **v0.1 — Core archive, CLI & MCP (requires X API keys only):** incremental gap-free `sync` via official X API (OAuth 1.0a, owned reads), including `note_tweet`, quoted tweets, links, and media `alt_text`, stored in local SQLite + FTS5 (`list`, `search`, `get`, `mark`, `export`, `status`, and read-only `xbd mcp`).
+2. **v0.2 — Optional digest module (requires an OpenAI-compatible LLM only when used):** configurable `MODEL` and `OPENAI_BASE_URL`, user `focus` profile, optional article reader (`trafilatura`), chunked delivery to Telegram / file / stdout for headless cron setups.
 
 ## License
 
