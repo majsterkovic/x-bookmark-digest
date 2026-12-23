@@ -51,7 +51,7 @@ def _make_bookmark(
 def test_store_creates_file_with_0600_permissions_and_schema_version(tmp_path: Path) -> None:
     db_path = tmp_path / "nested" / "state.db"
     with SqliteStore(db_path) as store:
-        assert store.get_meta("schema_version") == "1"
+        assert store.get_meta("schema_version") == "2"
         assert store.count_bookmarks() == 0
 
     mode = stat.S_IMODE(db_path.stat().st_mode)

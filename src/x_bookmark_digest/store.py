@@ -1,4 +1,4 @@
-"""SQLite + FTS5 archive store (schema_version = 1)."""
+"""SQLite + FTS5 archive & digest store (schema_version = 2 with automatic v1 -> v2 migration)."""
 
 from __future__ import annotations
 
@@ -7,24 +7,30 @@ import os
 import re
 import sqlite3
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from x_bookmark_digest.models import (
     Author,
     Bookmark,
+    DigestItemStatus,
+    DigestMessageRecord,
+    DigestRecord,
     EmbeddedTweet,
+    Entry,
     MediaItem,
+    ReadDepth,
     ReferencedTweetRef,
     SortMode,
     UserState,
 )
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 _L_STROKE_TABLE = str.maketrans({"ł": "l", "Ł": "L"})
 _SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 
-_DDL = """
+_DDL_V2 = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -49,6 +55,9 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     conversation_id TEXT,
     user_state TEXT NOT NULL DEFAULT 'unread',
     anchored INTEGER NOT NULL DEFAULT 0,
+    article_title TEXT,
+    article_text TEXT,
+    read_depth TEXT NOT NULL DEFAULT 'partial',
     raw_json TEXT NOT NULL
 );
 
@@ -70,7 +79,71 @@ CREATE VIRTUAL TABLE IF NOT EXISTS bookmarks_fts USING fts5(
     replied_to_text,
     media_alt_text,
     links_text,
+    article_title,
+    article_text,
     tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS digest_items (
+    bookmark_id TEXT PRIMARY KEY REFERENCES bookmarks(id),
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    entry_json TEXT,
+    digest_id TEXT REFERENCES digests(id),
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS digests (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    language TEXT NOT NULL,
+    sink TEXT NOT NULL,
+    status TEXT NOT NULL,
+    entries_json TEXT NOT NULL,
+    skipped_json TEXT NOT NULL,
+    delivered_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS digest_messages (
+    digest_id TEXT NOT NULL REFERENCES digests(id),
+    seq INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    delivered_at TEXT,
+    remote_id TEXT,
+    PRIMARY KEY (digest_id, seq)
+);
+"""
+
+_DDL_DIGEST_TABLES = """
+CREATE TABLE IF NOT EXISTS digests (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    language TEXT NOT NULL,
+    sink TEXT NOT NULL,
+    status TEXT NOT NULL,
+    entries_json TEXT NOT NULL,
+    skipped_json TEXT NOT NULL,
+    delivered_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS digest_items (
+    bookmark_id TEXT PRIMARY KEY REFERENCES bookmarks(id),
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    entry_json TEXT,
+    digest_id TEXT REFERENCES digests(id),
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS digest_messages (
+    digest_id TEXT NOT NULL REFERENCES digests(id),
+    seq INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    delivered_at TEXT,
+    remote_id TEXT,
+    PRIMARY KEY (digest_id, seq)
 );
 """
 
@@ -100,8 +173,12 @@ def _media_alt_for_fts(media: Sequence[MediaItem]) -> str:
     return " ".join(m.alt_text for m in media if m.alt_text)
 
 
+def _utc_now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 class SqliteStore:
-    """SQLite + FTS5 implementation of ArchiveStore (file or `:memory:`)."""
+    """SQLite + FTS5 implementation of ArchiveStore + DigestStore (file or `:memory:`)."""
 
     def __init__(self, path: Path | str) -> None:
         self._path = path
@@ -120,15 +197,97 @@ class SqliteStore:
         if not self._is_memory:
             self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
-        self._init_schema()
+        self._init_or_migrate_schema()
 
-    def _init_schema(self) -> None:
-        with self._conn:
-            self._conn.executescript(_DDL)
+    def _init_or_migrate_schema(self) -> None:
+        meta_exists = (
             self._conn.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
-                ("schema_version", SCHEMA_VERSION),
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+            ).fetchone()
+            is not None
+        )
+        if not meta_exists:
+            with self._conn:
+                self._conn.executescript(_DDL_V2)
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
+                    ("schema_version", SCHEMA_VERSION),
+                )
+            return
+
+        ver_row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()
+        version = int(ver_row["value"]) if ver_row is not None else 1
+        if version < 2:
+            self._migrate_v1_to_v2()
+
+    def _migrate_v1_to_v2(self) -> None:
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(bookmarks)").fetchall()}
+        with self._conn:
+            if "article_title" not in cols:
+                self._conn.execute("ALTER TABLE bookmarks ADD COLUMN article_title TEXT")
+            if "article_text" not in cols:
+                self._conn.execute("ALTER TABLE bookmarks ADD COLUMN article_text TEXT")
+            if "read_depth" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE bookmarks ADD COLUMN read_depth TEXT NOT NULL DEFAULT 'partial'"
+                )
+            self._conn.executescript(_DDL_DIGEST_TABLES)
+            # Rebuild FTS5 table to add article_title and article_text columns
+            self._conn.execute("DROP TABLE IF EXISTS bookmarks_fts")
+            self._conn.execute(
+                """
+                CREATE VIRTUAL TABLE bookmarks_fts USING fts5(
+                    bookmark_id UNINDEXED,
+                    author_username,
+                    author_name,
+                    text,
+                    quoted_text,
+                    replied_to_text,
+                    media_alt_text,
+                    links_text,
+                    article_title,
+                    article_text,
+                    tokenize = 'unicode61 remove_diacritics 2'
+                )
+                """
             )
+            rows = self._conn.execute("SELECT * FROM bookmarks").fetchall()
+            for row in rows:
+                bm = self._row_to_bookmark(row)
+                self._insert_fts_row(bm)
+            self._conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', '2') "
+                "ON CONFLICT(key) DO UPDATE SET value = '2'"
+            )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES ('digest_activated_at', ?)",
+                (_utc_now(),),
+            )
+
+    def _insert_fts_row(self, bookmark: Bookmark) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO bookmarks_fts (
+                bookmark_id, author_username, author_name, text,
+                quoted_text, replied_to_text, media_alt_text, links_text,
+                article_title, article_text
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                bookmark.id,
+                normalize_fts_text(bookmark.author.username),
+                normalize_fts_text(bookmark.author.name),
+                normalize_fts_text(bookmark.text),
+                normalize_fts_text(bookmark.quoted.text if bookmark.quoted else ""),
+                normalize_fts_text(bookmark.replied_to.text if bookmark.replied_to else ""),
+                normalize_fts_text(_media_alt_for_fts(bookmark.media)),
+                normalize_fts_text(_links_for_fts(bookmark.links)),
+                normalize_fts_text(bookmark.article_title or ""),
+                normalize_fts_text(bookmark.article_text or ""),
+            ),
+        )
 
     def close(self) -> None:
         self._conn.close()
@@ -174,7 +333,7 @@ class SqliteStore:
         row = self._conn.execute("SELECT COALESCE(MAX(sync_seq), 0) AS m FROM bookmarks").fetchone()
         return int(row["m"])
 
-    # -- Bookmark storage ----------------------------------------------------
+    # -- Bookmark storage (v0.1) ---------------------------------------------
 
     def count_bookmarks(self) -> int:
         row = self._conn.execute("SELECT COUNT(*) AS c FROM bookmarks").fetchone()
@@ -226,8 +385,9 @@ class SqliteStore:
                     created_at, fetched_at, sync_seq, text,
                     quoted_json, replied_to_json, x_article_json,
                     links_json, media_json, referenced_json,
-                    conversation_id, user_state, anchored, raw_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    conversation_id, user_state, anchored,
+                    article_title, article_text, read_depth, raw_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     bookmark.id,
@@ -248,28 +408,37 @@ class SqliteStore:
                     bookmark.conversation_id,
                     initial_state,
                     1 if anchored else 0,
+                    bookmark.article_title,
+                    bookmark.article_text,
+                    bookmark.read_depth,
                     raw_json,
                 ),
             )
-            self._conn.execute(
-                """
-                INSERT INTO bookmarks_fts (
-                    bookmark_id, author_username, author_name, text,
-                    quoted_text, replied_to_text, media_alt_text, links_text
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    bookmark.id,
-                    normalize_fts_text(bookmark.author.username),
-                    normalize_fts_text(bookmark.author.name),
-                    normalize_fts_text(bookmark.text),
-                    normalize_fts_text(bookmark.quoted.text if bookmark.quoted else ""),
-                    normalize_fts_text(bookmark.replied_to.text if bookmark.replied_to else ""),
-                    normalize_fts_text(_media_alt_for_fts(bookmark.media)),
-                    normalize_fts_text(_links_for_fts(bookmark.links)),
-                ),
-            )
+            self._insert_fts_row(bookmark)
         return True, False
+
+    def update_bookmark_article(
+        self,
+        bookmark_id: str,
+        title: str | None,
+        text: str | None,
+        read_depth: ReadDepth,
+    ) -> None:
+        """Persist enriched article text for a bookmark and refresh its FTS5 entry."""
+        with self._conn:
+            self._conn.execute(
+                "UPDATE bookmarks SET article_title = ?, article_text = ?, read_depth = ? "
+                "WHERE id = ?",
+                (title, text, read_depth, bookmark_id),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM bookmarks WHERE id = ?", (bookmark_id,)
+            ).fetchone()
+            if row is not None:
+                self._conn.execute(
+                    "DELETE FROM bookmarks_fts WHERE bookmark_id = ?", (bookmark_id,)
+                )
+                self._insert_fts_row(self._row_to_bookmark(row))
 
     def anchor_all_and_close_gap(self, completed_at: str) -> int:
         """Mark all unanchored bookmarks as anchored and clear gap state atomically."""
@@ -303,6 +472,7 @@ class SqliteStore:
             ReferencedTweetRef.model_validate(r) for r in json.loads(row["referenced_json"])
         ]
         raw = json.loads(row["raw_json"])
+        keys = set(row.keys())
         return Bookmark(
             id=row["id"],
             url=row["url"],
@@ -324,6 +494,9 @@ class SqliteStore:
             referenced=referenced,
             user_state=row["user_state"],
             anchored=bool(row["anchored"]),
+            article_title=row["article_title"] if "article_title" in keys else None,
+            article_text=row["article_text"] if "article_text" in keys else None,
+            read_depth=row["read_depth"] if "read_depth" in keys else "partial",
             raw=raw,
         )
 
@@ -430,3 +603,280 @@ class SqliteStore:
                 else:
                     not_found.append(bid)
         return updated, not_found
+
+    # -- Digest state & delivery storage (v0.2) ------------------------------
+
+    def enqueue_unread_for_digest(
+        self,
+        *,
+        include_existing: bool = False,
+        now_iso: str | None = None,
+    ) -> int:
+        """Enqueue unread bookmarks not yet in `digest_items`."""
+        now = now_iso or _utc_now()
+        activated_at = self.get_meta("digest_activated_at")
+        if activated_at is None:
+            self.set_meta("digest_activated_at", now)
+            activated_at = now
+
+        with self._conn:
+            if include_existing:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO digest_items (bookmark_id, status, attempts, updated_at)
+                    SELECT b.id, 'pending', 0, ?
+                    FROM bookmarks b
+                    WHERE b.user_state = 'unread'
+                    """,
+                    (now,),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO digest_items (bookmark_id, status, attempts, updated_at)
+                    SELECT b.id, 'pending', 0, ?
+                    FROM bookmarks b
+                    WHERE b.user_state = 'unread' AND b.fetched_at >= ?
+                    """,
+                    (now, activated_at),
+                )
+            return cur.rowcount
+
+    def list_pending_digest_bookmarks(self) -> list[Bookmark]:
+        rows = self._conn.execute(
+            """
+            SELECT b.*
+            FROM digest_items di
+            JOIN bookmarks b ON b.id = di.bookmark_id
+            WHERE di.status IN ('pending', 'failed')
+            ORDER BY b.sync_seq DESC, b.id DESC
+            """
+        ).fetchall()
+        return [self._row_to_bookmark(r) for r in rows]
+
+    def mark_digest_item_summarised(
+        self,
+        bookmark_id: str,
+        entry: Entry,
+        *,
+        now_iso: str | None = None,
+    ) -> None:
+        now = now_iso or _utc_now()
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE digest_items
+                SET status = 'summarised', entry_json = ?, last_error = NULL, updated_at = ?
+                WHERE bookmark_id = ?
+                """,
+                (entry.model_dump_json(), now, bookmark_id),
+            )
+
+    def record_digest_item_failure(
+        self,
+        bookmark_id: str,
+        error: str,
+        *,
+        max_attempts: int = 3,
+        now_iso: str | None = None,
+    ) -> DigestItemStatus:
+        """Increment per-item attempts; transition to `skipped` when attempts >= max_attempts."""
+        now = now_iso or _utc_now()
+        with self._conn:
+            row = self._conn.execute(
+                "SELECT attempts FROM digest_items WHERE bookmark_id = ?", (bookmark_id,)
+            ).fetchone()
+            attempts = (int(row["attempts"]) if row is not None else 0) + 1
+            new_status: DigestItemStatus = "skipped" if attempts >= max_attempts else "failed"
+            self._conn.execute(
+                """
+                UPDATE digest_items
+                SET status = ?, attempts = ?, last_error = ?, updated_at = ?
+                WHERE bookmark_id = ?
+                """,
+                (new_status, attempts, error[:500], now, bookmark_id),
+            )
+            return new_status
+
+    def list_ready_for_delivery(self) -> tuple[list[Entry], list[tuple[Bookmark, str]]]:
+        """Return `(summarised_entries, [(skipped_bookmark, last_error), ...])`."""
+        entry_rows = self._conn.execute(
+            """
+            SELECT di.entry_json
+            FROM digest_items di
+            JOIN bookmarks b ON b.id = di.bookmark_id
+            WHERE di.status = 'summarised' AND di.entry_json IS NOT NULL
+            ORDER BY b.created_at DESC, b.id DESC
+            """
+        ).fetchall()
+        entries = [Entry.model_validate_json(r["entry_json"]) for r in entry_rows]
+
+        skipped_rows = self._conn.execute(
+            """
+            SELECT b.*, di.last_error
+            FROM digest_items di
+            JOIN bookmarks b ON b.id = di.bookmark_id
+            WHERE di.status = 'skipped'
+            ORDER BY b.sync_seq DESC, b.id DESC
+            """
+        ).fetchall()
+        skipped = [
+            (self._row_to_bookmark(r), str(r["last_error"] or "processing failed"))
+            for r in skipped_rows
+        ]
+        return entries, skipped
+
+    def digest_item_counts(self) -> dict[str, int]:
+        counts = {
+            "pending": 0,
+            "summarised": 0,
+            "delivered": 0,
+            "failed": 0,
+            "skipped": 0,
+            "skipped_reported": 0,
+        }
+        rows = self._conn.execute(
+            "SELECT status, COUNT(*) AS c FROM digest_items GROUP BY status"
+        ).fetchall()
+        for r in rows:
+            counts[r["status"]] = int(r["c"])
+        return counts
+
+    def create_pending_digest(
+        self,
+        *,
+        digest_id: str,
+        created_at: str,
+        language: str,
+        sink: str,
+        entries: Sequence[Entry],
+        skipped_ids: Sequence[str],
+        chunks: Sequence[str],
+    ) -> DigestRecord:
+        entries_json = json.dumps([e.model_dump() for e in entries], ensure_ascii=False)
+        skipped_json = json.dumps(list(skipped_ids), ensure_ascii=False)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO digests (
+                    id, created_at, language, sink, status,
+                    entries_json, skipped_json, delivered_at
+                ) VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL)
+                """,
+                (digest_id, created_at, language, sink, entries_json, skipped_json),
+            )
+            for seq, body in enumerate(chunks):
+                self._conn.execute(
+                    """
+                    INSERT INTO digest_messages (digest_id, seq, body, delivered_at, remote_id)
+                    VALUES (?, ?, ?, NULL, NULL)
+                    """,
+                    (digest_id, seq, body),
+                )
+        rec = self.get_pending_digest(sink)
+        assert rec is not None
+        return rec
+
+    def get_pending_digest(self, sink: str) -> DigestRecord | None:
+        row = self._conn.execute(
+            """
+            SELECT * FROM digests
+            WHERE sink = ? AND delivered_at IS NULL AND status != 'delivered'
+            ORDER BY created_at ASC
+            LIMIT 1
+            """,
+            (sink,),
+        ).fetchone()
+        if row is None:
+            return None
+        msg_rows = self._conn.execute(
+            "SELECT * FROM digest_messages WHERE digest_id = ? ORDER BY seq ASC",
+            (row["id"],),
+        ).fetchall()
+        messages = [
+            DigestMessageRecord(
+                digest_id=m["digest_id"],
+                seq=int(m["seq"]),
+                body=m["body"],
+                delivered_at=m["delivered_at"],
+                remote_id=m["remote_id"],
+            )
+            for m in msg_rows
+        ]
+        entries = [Entry.model_validate(e) for e in json.loads(row["entries_json"])]
+        skipped_ids = list(json.loads(row["skipped_json"]))
+        return DigestRecord(
+            id=row["id"],
+            created_at=row["created_at"],
+            language=row["language"],
+            sink=row["sink"],
+            status=row["status"],
+            entries=entries,
+            skipped_ids=skipped_ids,
+            delivered_at=row["delivered_at"],
+            messages=messages,
+        )
+
+    def mark_chunk_delivered(
+        self,
+        digest_id: str,
+        seq: int,
+        delivered_at: str,
+        *,
+        remote_id: str | None = None,
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE digest_messages
+                SET delivered_at = ?, remote_id = ?
+                WHERE digest_id = ? AND seq = ?
+                """,
+                (delivered_at, remote_id, digest_id, seq),
+            )
+
+    def finalize_digest_delivered(self, digest_id: str, delivered_at: str) -> None:
+        """Atomically mark digest delivered and close all its summarised & skipped items."""
+        with self._conn:
+            undelivered = self._conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM digest_messages
+                WHERE digest_id = ? AND delivered_at IS NULL
+                """,
+                (digest_id,),
+            ).fetchone()
+            if int(undelivered["c"]) > 0:
+                raise ValueError(f"Cannot finalize digest {digest_id}: undelivered chunks remain")
+
+            row = self._conn.execute(
+                "SELECT entries_json, skipped_json FROM digests WHERE id = ?",
+                (digest_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Digest not found: {digest_id}")
+
+            entry_ids = [e["bookmark_id"] for e in json.loads(row["entries_json"])]
+            skipped_ids = list(json.loads(row["skipped_json"]))
+
+            self._conn.execute(
+                "UPDATE digests SET status = 'delivered', delivered_at = ? WHERE id = ?",
+                (delivered_at, digest_id),
+            )
+            for bid in entry_ids:
+                self._conn.execute(
+                    """
+                    UPDATE digest_items
+                    SET status = 'delivered', digest_id = ?, updated_at = ?
+                    WHERE bookmark_id = ? AND status = 'summarised'
+                    """,
+                    (digest_id, delivered_at, bid),
+                )
+            for bid in skipped_ids:
+                self._conn.execute(
+                    """
+                    UPDATE digest_items
+                    SET status = 'skipped_reported', digest_id = ?, updated_at = ?
+                    WHERE bookmark_id = ? AND status = 'skipped'
+                    """,
+                    (digest_id, delivered_at, bid),
+                )

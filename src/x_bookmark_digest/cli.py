@@ -13,11 +13,15 @@ from typing import Annotated, Any
 import typer
 
 from x_bookmark_digest.config import AppConfig, load_config
-from x_bookmark_digest.errors import ConfigError, NotFoundError, XbdError
+from x_bookmark_digest.digest import render_for_format, run_digest, run_send
+from x_bookmark_digest.errors import ConfigError, DeliveryError, NotFoundError, XbdError
 from x_bookmark_digest.lock import file_lock
 from x_bookmark_digest.models import Bookmark, SortMode, UserState
+from x_bookmark_digest.reader import HttpReader, NullReader, Reader
 from x_bookmark_digest.redact import redact_secrets
+from x_bookmark_digest.sinks import FileSink, Sink, StdoutSink, TelegramSink
 from x_bookmark_digest.store import SqliteStore
+from x_bookmark_digest.summariser import OpenAICompatSummariser, Summariser
 from x_bookmark_digest.sync import SyncOptions, run_sync
 from x_bookmark_digest.x_client import BookmarkSource, XApiSource
 
@@ -40,6 +44,51 @@ QuietOpt = Annotated[bool, typer.Option("--quiet", "-q", help="Suppress human-re
 def _build_source(cfg: AppConfig) -> BookmarkSource:
     creds = cfg.require_x_credentials()
     return XApiSource(creds, max_wait=cfg.max_wait)
+
+
+def _build_summariser(cfg: AppConfig) -> Summariser:
+    llm_cfg = cfg.require_llm_config()
+    return OpenAICompatSummariser(
+        llm_cfg,
+        language=cfg.digest_language,
+        focus=cfg.digest_focus,
+        input_max_chars=cfg.summary_input_max_chars,
+    )
+
+
+def _build_reader(cfg: AppConfig) -> Reader:
+    if cfg.reader_enabled:
+        return HttpReader(max_chars=cfg.reader_max_chars)
+    return NullReader()
+
+
+def _build_sink(cfg: AppConfig, sink_name: str) -> Sink:
+    if sink_name == "stdout":
+        return StdoutSink(writer=typer.echo)
+    if sink_name == "file":
+        return FileSink(cfg.require_output_dir())
+    if sink_name == "telegram":
+        return TelegramSink(cfg.require_telegram_config(), max_wait=cfg.max_wait)
+    raise ConfigError(f"Invalid --sink: {sink_name} (expected telegram|file|stdout)")
+
+
+def _send_error_alert(cfg: AppConfig, sink_name: str, exc: XbdError) -> None:
+    """Best-effort alert via the configured sink on fatal run errors."""
+    if sink_name != "telegram":
+        return
+    try:
+        sink = _build_sink(cfg, sink_name)
+    except Exception:
+        return
+    safe_msg = redact_secrets(exc.message, cfg.secret_values())
+    body = f"<b>xbd run alert [{exc.code}]</b>\n{safe_msg}"
+    try:
+        sink.deliver_chunk(body, digest_id="alert", seq=0)
+    except Exception:
+        pass
+    finally:
+        if hasattr(sink, "close"):
+            sink.close()
 
 
 def _today_utc() -> str:
@@ -214,13 +263,19 @@ def cmd_init(
 
 @app.command("check")
 def cmd_check(
+    with_llm: Annotated[
+        bool, typer.Option("--with-llm", help="Also validate LLM configuration.")
+    ] = False,
+    sink: Annotated[
+        str | None, typer.Option("--sink", help="Also validate sink config (telegram|file|stdout).")
+    ] = None,
     json_out: JsonOpt = False,
     data_dir: DataDirOpt = None,
     config: ConfigOpt = None,
     env_file: EnvFileOpt = None,
     quiet: QuietOpt = False,
 ) -> None:
-    """Preflight check: configuration, SQLite DB, and live X API /2/users/me."""
+    """Preflight check: configuration, SQLite DB, live X API /2/users/me, optional LLM/sink."""
     secrets: list[str] = []
     try:
         cfg = _load_cfg(data_dir=data_dir, config_path=config, env_file=env_file)
@@ -236,17 +291,36 @@ def cmd_check(
             if hasattr(source, "close"):
                 source.close()
 
+        llm_info: dict[str, Any] | None = None
+        if with_llm:
+            llm_cfg = cfg.require_llm_config()
+            llm_info = {"ok": True, "base_url": llm_cfg.base_url, "model": llm_cfg.model}
+
+        sink_info: dict[str, Any] | None = None
+        if sink is not None:
+            if sink == "telegram":
+                cfg.require_telegram_config()
+            elif sink == "file":
+                cfg.require_output_dir()
+            elif sink != "stdout":
+                raise ConfigError(f"Invalid --sink: {sink}")
+            sink_info = {"ok": True, "sink": sink}
+
         data = {
             "x_api": {"ok": True, "user_id": me.id, "username": me.username},
             "db": db_info,
-            "llm": None,
-            "sink": None,
+            "llm": llm_info,
+            "sink": sink_info,
         }
         if json_out:
             _emit_json(command="check", status="ok", data=data)
         elif not quiet:
             typer.echo(f"X API OK: @{me.username} ({me.id})")
             typer.echo(f"DB OK: {cfg.db_path}")
+            if llm_info:
+                typer.echo(f"LLM config OK: {llm_info['model']} @ {llm_info['base_url']}")
+            if sink_info:
+                typer.echo(f"Sink config OK: {sink_info['sink']}")
             if db_info["last_402_at"]:
                 typer.echo(f"Warning: last 402 CreditsDepleted at {db_info['last_402_at']}")
     except typer.Exit:
@@ -606,6 +680,309 @@ def cmd_status(
         raise
     except Exception as exc:
         _handle_error("status", exc, as_json=json_out, secrets=secrets)
+
+
+@app.command("digest")
+def cmd_digest(
+    preview: Annotated[
+        bool, typer.Option("--preview", help="Render preview without sending.")
+    ] = False,
+    fmt: Annotated[str, typer.Option("--format", help="Preview format: text|md|telegram")] = "text",
+    include_existing: Annotated[
+        bool,
+        typer.Option(
+            "--include-existing", help="Include unread bookmarks fetched before digest activation."
+        ),
+    ] = False,
+    json_out: JsonOpt = False,
+    data_dir: DataDirOpt = None,
+    config: ConfigOpt = None,
+    env_file: EnvFileOpt = None,
+    quiet: QuietOpt = False,
+) -> None:
+    """Summarise pending unread bookmarks (optional LLM, never mutates delivery table)."""
+    secrets: list[str] = []
+    t0 = time.monotonic()
+    try:
+        if fmt not in ("text", "md", "telegram"):
+            raise ConfigError(f"Invalid --format: {fmt} (expected text|md|telegram)")
+        cfg = _load_cfg(data_dir=data_dir, config_path=config, env_file=env_file)
+        secrets = cfg.secret_values()
+        summariser = _build_summariser(cfg)
+        reader = _build_reader(cfg)
+        try:
+            with file_lock(cfg.lock_path), SqliteStore(cfg.db_path) as store:
+                res = run_digest(
+                    store,
+                    summariser,
+                    reader,
+                    include_existing=include_existing,
+                    max_attempts=cfg.max_attempts,
+                    concurrency=cfg.concurrency,
+                )
+                chunks: list[str] = []
+                if preview and (res.ready_entries or res.ready_skipped):
+                    bms: dict[str, Bookmark] = {}
+                    for e in res.ready_entries:
+                        bm = store.get_bookmark(e.bookmark_id)
+                        if bm is not None:
+                            bms[e.bookmark_id] = bm
+                    for bm, _ in res.ready_skipped:
+                        bms[bm.id] = bm
+                    chunks = render_for_format(
+                        fmt,
+                        res.ready_entries,
+                        bms,
+                        skipped=res.ready_skipped,
+                        top_n=cfg.top_n,
+                        language=cfg.digest_language,
+                    )
+        finally:
+            if hasattr(summariser, "close"):
+                summariser.close()
+            if hasattr(reader, "close"):
+                reader.close()
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        status = "ok" if (res.ready_entries or res.ready_skipped) else "empty"
+        data: dict[str, Any] = {
+            "enqueued": res.enqueued,
+            "summarised": res.summarised,
+            "failed": res.failed,
+            "skipped": res.skipped,
+            "ready_entries": len(res.ready_entries),
+            "ready_skipped": len(res.ready_skipped),
+        }
+        if preview:
+            data["format"] = fmt
+            data["chunks"] = chunks
+
+        if json_out:
+            _emit_json(
+                command="digest",
+                status=status,
+                data=data,
+                stats={
+                    "duration_ms": duration_ms,
+                    "input_tokens": res.input_tokens,
+                    "output_tokens": res.output_tokens,
+                },
+            )
+        elif not quiet:
+            if preview and chunks:
+                for chunk in chunks:
+                    typer.echo(chunk)
+            else:
+                typer.echo(
+                    f"Digest ready: summarised={res.summarised}, failed={res.failed}, "
+                    f"skipped={res.skipped}, ready={len(res.ready_entries)} "
+                    f"(tokens in={res.input_tokens}, out={res.output_tokens})"
+                )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _handle_error("digest", exc, as_json=json_out, secrets=secrets)
+
+
+@app.command("send")
+def cmd_send(
+    sink: Annotated[
+        str, typer.Option("--sink", help="Delivery sink: telegram|file|stdout")
+    ] = "stdout",
+    json_out: JsonOpt = False,
+    data_dir: DataDirOpt = None,
+    config: ConfigOpt = None,
+    env_file: EnvFileOpt = None,
+    quiet: QuietOpt = False,
+) -> None:
+    """Deliver ready digest (or resume unfinished chunk delivery) to the chosen sink."""
+    secrets: list[str] = []
+    t0 = time.monotonic()
+    try:
+        cfg = _load_cfg(data_dir=data_dir, config_path=config, env_file=env_file)
+        secrets = cfg.secret_values()
+        sink_adapter = _build_sink(cfg, sink)
+        try:
+            with file_lock(cfg.lock_path), SqliteStore(cfg.db_path) as store:
+                res = run_send(
+                    store,
+                    sink_name=sink,
+                    sink=sink_adapter,
+                    language=cfg.digest_language,
+                    top_n=cfg.top_n,
+                )
+        finally:
+            if hasattr(sink_adapter, "close"):
+                sink_adapter.close()
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        data = {
+            "digest_id": res.digest_id,
+            "sink": res.sink,
+            "chunks_sent": res.chunks_sent,
+            "chunks_total": res.chunks_total,
+            "entries_count": res.entries_count,
+            "skipped_count": res.skipped_count,
+        }
+        if json_out:
+            _emit_json(
+                command="send",
+                status=res.status,
+                data=data,
+                stats={"duration_ms": duration_ms},
+            )
+        elif not quiet and sink != "stdout":
+            if res.status == "empty":
+                typer.echo("Nothing to send.")
+            else:
+                typer.echo(
+                    f"Sent digest {res.digest_id} to {res.sink}: "
+                    f"entries={res.entries_count}, skipped={res.skipped_count}, "
+                    f"chunks={res.chunks_sent}/{res.chunks_total}"
+                )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _handle_error("send", exc, as_json=json_out, secrets=secrets)
+
+
+@app.command("run")
+def cmd_run(
+    sink: Annotated[
+        str, typer.Option("--sink", help="Delivery sink: telegram|file|stdout")
+    ] = "stdout",
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Sync + summarise only; do not send or mark delivered."),
+    ] = False,
+    full: Annotated[bool, typer.Option("--full", help="Initial full import mode.")] = False,
+    limit: Annotated[
+        int | None, typer.Option("--limit", min=1, help="Initial baseline limit.")
+    ] = None,
+    seed: Annotated[bool, typer.Option("--seed", help="Mark imported baseline as read.")] = False,
+    max_reads: Annotated[int | None, typer.Option("--max-reads", min=1)] = None,
+    include_existing: Annotated[
+        bool, typer.Option("--include-existing", help="Include pre-existing unread bookmarks.")
+    ] = False,
+    json_out: JsonOpt = False,
+    data_dir: DataDirOpt = None,
+    config: ConfigOpt = None,
+    env_file: EnvFileOpt = None,
+    quiet: QuietOpt = False,
+) -> None:
+    """Full automated pipeline for cron: sync -> digest -> send."""
+    secrets: list[str] = []
+    cfg: AppConfig | None = None
+    t0 = time.monotonic()
+    try:
+        overrides = {"max_reads": max_reads} if max_reads is not None else None
+        cfg = _load_cfg(
+            data_dir=data_dir,
+            config_path=config,
+            env_file=env_file,
+            extra_overrides=overrides,
+        )
+        secrets = cfg.secret_values()
+        source = _build_source(cfg)
+        summariser = _build_summariser(cfg)
+        reader = _build_reader(cfg)
+        sink_adapter = None if dry_run else _build_sink(cfg, sink)
+        try:
+            with file_lock(cfg.lock_path), SqliteStore(cfg.db_path) as store:
+                sync_res = run_sync(
+                    store,
+                    source,
+                    options=SyncOptions(
+                        initial_page_size=cfg.initial_page_size,
+                        max_reads=cfg.max_reads,
+                        daily_max_reads=cfg.daily_max_reads,
+                        stop_after_known=cfg.stop_after_known,
+                        full=full,
+                        limit=limit,
+                        seed=seed,
+                        max_reads_explicit=max_reads is not None,
+                    ),
+                )
+                dig_res = run_digest(
+                    store,
+                    summariser,
+                    reader,
+                    include_existing=include_existing,
+                    max_attempts=cfg.max_attempts,
+                    concurrency=cfg.concurrency,
+                )
+                send_data: dict[str, Any] | None = None
+                if not dry_run and sink_adapter is not None:
+                    send_res = run_send(
+                        store,
+                        sink_name=sink,
+                        sink=sink_adapter,
+                        language=cfg.digest_language,
+                        top_n=cfg.top_n,
+                    )
+                    send_data = {
+                        "status": send_res.status,
+                        "digest_id": send_res.digest_id,
+                        "sink": send_res.sink,
+                        "chunks_sent": send_res.chunks_sent,
+                        "chunks_total": send_res.chunks_total,
+                        "entries_count": send_res.entries_count,
+                        "skipped_count": send_res.skipped_count,
+                    }
+        finally:
+            for resource in (source, summariser, reader, sink_adapter):
+                if resource is not None and hasattr(resource, "close"):
+                    resource.close()
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        if not sync_res.complete:
+            overall_status = "partial"
+        elif send_data is not None and send_data["status"] == "empty" and not sync_res.new_ids:
+            overall_status = "empty"
+        else:
+            overall_status = "ok"
+
+        data = {
+            "dry_run": dry_run,
+            "sync": sync_res.to_data_dict(),
+            "digest": {
+                "enqueued": dig_res.enqueued,
+                "summarised": dig_res.summarised,
+                "failed": dig_res.failed,
+                "skipped": dig_res.skipped,
+                "ready_entries": len(dig_res.ready_entries),
+                "ready_skipped": len(dig_res.ready_skipped),
+            },
+            "sent": send_data,
+        }
+        stats = {
+            "duration_ms": duration_ms,
+            "input_tokens": dig_res.input_tokens,
+            "output_tokens": dig_res.output_tokens,
+            "est_x_cost_usd": sync_res.est_x_cost_usd,
+        }
+        if json_out:
+            _emit_json(command="run", status=overall_status, data=data, stats=stats)
+        elif not quiet:
+            if dry_run:
+                typer.echo(
+                    "Dry-run complete (note: X API credits were consumed during sync; "
+                    f"reads={sync_res.reads_used}, summarised={dig_res.summarised})."
+                )
+            else:
+                typer.echo(
+                    f"Run {overall_status}: new={len(sync_res.new_ids)}, "
+                    f"summarised={dig_res.summarised}, "
+                    f"sent={send_data['entries_count'] if send_data else 0}"
+                )
+    except typer.Exit:
+        raise
+    except XbdError as exc:
+        if cfg is not None and not dry_run and not isinstance(exc, DeliveryError):
+            _send_error_alert(cfg, sink, exc)
+        _handle_error("run", exc, as_json=json_out, secrets=secrets)
+    except Exception as exc:
+        _handle_error("run", exc, as_json=json_out, secrets=secrets)
 
 
 @app.command("mcp")

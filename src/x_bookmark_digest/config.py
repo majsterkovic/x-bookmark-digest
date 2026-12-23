@@ -21,6 +21,9 @@ X_CREDENTIAL_VARS = (
     "X_ACCESS_TOKEN_SECRET",
 )
 
+LLM_CONFIG_VARS = ("OPENAI_BASE_URL", "OPENAI_API_KEY", "MODEL")
+TELEGRAM_CONFIG_VARS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+
 _ENV_TO_FIELD = {
     "DATA_DIR": "data_dir",
     "INITIAL_PAGE_SIZE": "initial_page_size",
@@ -32,6 +35,21 @@ _ENV_TO_FIELD = {
     "X_CONSUMER_SECRET": "x_consumer_secret",
     "X_ACCESS_TOKEN": "x_access_token",
     "X_ACCESS_TOKEN_SECRET": "x_access_token_secret",
+    # v0.2 optional digest & delivery settings
+    "OPENAI_BASE_URL": "openai_base_url",
+    "OPENAI_API_KEY": "openai_api_key",
+    "MODEL": "model",
+    "DIGEST_LANGUAGE": "digest_language",
+    "DIGEST_FOCUS": "focus",
+    "CONCURRENCY": "concurrency",
+    "MAX_ATTEMPTS": "max_attempts",
+    "TOP_N": "top_n",
+    "READER_ENABLED": "reader_enabled",
+    "READER_MAX_CHARS": "reader_max_chars",
+    "SUMMARY_INPUT_MAX_CHARS": "summary_input_max_chars",
+    "TELEGRAM_BOT_TOKEN": "telegram_bot_token",
+    "TELEGRAM_CHAT_ID": "telegram_chat_id",
+    "OUTPUT_DIR": "output_dir",
 }
 
 
@@ -52,6 +70,19 @@ class XCredentials:
 
 
 @dataclass(frozen=True)
+class LLMConfig:
+    base_url: str
+    api_key: str
+    model: str
+
+
+@dataclass(frozen=True)
+class TelegramConfig:
+    bot_token: str
+    chat_id: str
+
+
+@dataclass(frozen=True)
 class AppConfig:
     data_dir: Path
     config_dir: Path
@@ -60,7 +91,19 @@ class AppConfig:
     daily_max_reads: int = 500
     stop_after_known: int = 10
     max_wait: int = 120
+    # v0.2 optional digest & delivery settings
+    digest_language: str = "en"
+    digest_focus: str | None = None
+    concurrency: int = 4
+    max_attempts: int = 3
+    top_n: int = 10
+    reader_enabled: bool = False
+    reader_max_chars: int = 6000
+    summary_input_max_chars: int = 10000
+    output_dir: Path | None = None
     _raw_x_creds: Mapping[str, str | None] = None  # type: ignore[assignment]
+    _raw_llm: Mapping[str, str | None] = None  # type: ignore[assignment]
+    _raw_telegram: Mapping[str, str | None] = None  # type: ignore[assignment]
 
     @property
     def db_path(self) -> Path:
@@ -90,9 +133,58 @@ class AppConfig:
         missing = [var for var in X_CREDENTIAL_VARS if not raw.get(var)]
         raise ConfigError(f"Missing required X API environment variables: {', '.join(missing)}")
 
+    @property
+    def llm_config(self) -> LLMConfig | None:
+        raw = self._raw_llm or {}
+        if all(raw.get(var) for var in LLM_CONFIG_VARS):
+            return LLMConfig(
+                base_url=str(raw["OPENAI_BASE_URL"]).rstrip("/"),
+                api_key=str(raw["OPENAI_API_KEY"]),
+                model=str(raw["MODEL"]),
+            )
+        return None
+
+    def require_llm_config(self) -> LLMConfig:
+        cfg = self.llm_config
+        if cfg is not None:
+            return cfg
+        raw = self._raw_llm or {}
+        missing = [var for var in LLM_CONFIG_VARS if not raw.get(var)]
+        raise ConfigError(f"Missing required LLM environment variables: {', '.join(missing)}")
+
+    @property
+    def telegram_config(self) -> TelegramConfig | None:
+        raw = self._raw_telegram or {}
+        if all(raw.get(var) for var in TELEGRAM_CONFIG_VARS):
+            return TelegramConfig(
+                bot_token=str(raw["TELEGRAM_BOT_TOKEN"]),
+                chat_id=str(raw["TELEGRAM_CHAT_ID"]),
+            )
+        return None
+
+    def require_telegram_config(self) -> TelegramConfig:
+        cfg = self.telegram_config
+        if cfg is not None:
+            return cfg
+        raw = self._raw_telegram or {}
+        missing = [var for var in TELEGRAM_CONFIG_VARS if not raw.get(var)]
+        raise ConfigError(f"Missing required Telegram environment variables: {', '.join(missing)}")
+
+    def require_output_dir(self) -> Path:
+        if self.output_dir is None:
+            raise ConfigError("Missing required OUTPUT_DIR for file sink")
+        return self.output_dir
+
     def secret_values(self) -> list[str]:
-        raw = self._raw_x_creds or {}
-        return [str(v) for v in raw.values() if v]
+        vals: list[str] = []
+        for mapping in (self._raw_x_creds,):
+            if mapping:
+                vals.extend(str(v) for v in mapping.values() if v)
+        if self._raw_llm and self._raw_llm.get("OPENAI_API_KEY"):
+            vals.append(str(self._raw_llm["OPENAI_API_KEY"]))
+        if self._raw_telegram and self._raw_telegram.get("TELEGRAM_BOT_TOKEN"):
+            vals.append(str(self._raw_telegram["TELEGRAM_BOT_TOKEN"]))
+        return vals
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
@@ -138,6 +230,17 @@ def _parse_int(name: str, value: Any, *, min_val: int, max_val: int | None = Non
     return parsed
 
 
+def _parse_bool(name: str, value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"Invalid boolean value for {name}")
+
+
 def _apply_mapping(target: dict[str, Any], source: Mapping[str, Any]) -> None:
     for key, val in source.items():
         if val is None or val == "":
@@ -174,6 +277,13 @@ def load_config(
         "daily_max_reads": 500,
         "stop_after_known": 10,
         "max_wait": 120,
+        "digest_language": "en",
+        "concurrency": 4,
+        "max_attempts": 3,
+        "top_n": 10,
+        "reader_enabled": False,
+        "reader_max_chars": 6000,
+        "summary_input_max_chars": 10000,
     }
 
     # 1. XDG config.yaml and XDG .env
@@ -198,12 +308,27 @@ def load_config(
         _apply_mapping(merged, cli_overrides)
 
     data_dir = Path(str(merged["data_dir"])).expanduser()
+    output_dir_raw = merged.get("output_dir")
+    output_dir = Path(str(output_dir_raw)).expanduser() if output_dir_raw else None
+
     raw_x_creds = {
         "X_CONSUMER_KEY": merged.get("x_consumer_key"),
         "X_CONSUMER_SECRET": merged.get("x_consumer_secret"),
         "X_ACCESS_TOKEN": merged.get("x_access_token"),
         "X_ACCESS_TOKEN_SECRET": merged.get("x_access_token_secret"),
     }
+    raw_llm = {
+        "OPENAI_BASE_URL": merged.get("openai_base_url"),
+        "OPENAI_API_KEY": merged.get("openai_api_key"),
+        "MODEL": merged.get("model"),
+    }
+    raw_telegram = {
+        "TELEGRAM_BOT_TOKEN": merged.get("telegram_bot_token"),
+        "TELEGRAM_CHAT_ID": merged.get("telegram_chat_id"),
+    }
+
+    focus_raw = merged.get("focus") or merged.get("digest_focus")
+    focus = str(focus_raw).strip() if focus_raw else None
 
     return AppConfig(
         data_dir=data_dir,
@@ -215,5 +340,18 @@ def load_config(
         daily_max_reads=_parse_int("daily_max_reads", merged["daily_max_reads"], min_val=1),
         stop_after_known=_parse_int("stop_after_known", merged["stop_after_known"], min_val=1),
         max_wait=_parse_int("max_wait", merged["max_wait"], min_val=0),
+        digest_language=str(merged["digest_language"]).strip() or "en",
+        digest_focus=focus,
+        concurrency=_parse_int("concurrency", merged["concurrency"], min_val=1, max_val=16),
+        max_attempts=_parse_int("max_attempts", merged["max_attempts"], min_val=1),
+        top_n=_parse_int("top_n", merged["top_n"], min_val=1),
+        reader_enabled=_parse_bool("reader_enabled", merged["reader_enabled"]),
+        reader_max_chars=_parse_int("reader_max_chars", merged["reader_max_chars"], min_val=200),
+        summary_input_max_chars=_parse_int(
+            "summary_input_max_chars", merged["summary_input_max_chars"], min_val=500
+        ),
+        output_dir=output_dir,
         _raw_x_creds=raw_x_creds,
+        _raw_llm=raw_llm,
+        _raw_telegram=raw_telegram,
     )

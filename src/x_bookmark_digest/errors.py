@@ -69,3 +69,27 @@ class TransientError(XbdError):
 class NotFoundError(XbdError):
     default_code = "NOT_FOUND"
     default_exit_code = 1
+
+
+class LlmError(XbdError):
+    default_code = "LLM_ERROR"
+    default_exit_code = 6
+
+
+class LlmSystemError(LlmError):
+    """Systemic LLM outage/auth/rate-limit error (must NOT increment item attempts)."""
+
+    default_code = "LLM_SYSTEM_ERROR"
+    default_exit_code = 6
+
+
+class LlmItemError(LlmError):
+    """Per-bookmark LLM content/schema failure (increments item attempts)."""
+
+    default_code = "LLM_ITEM_ERROR"
+    default_exit_code = 6
+
+
+class DeliveryError(XbdError):
+    default_code = "DELIVERY_ERROR"
+    default_exit_code = 7
