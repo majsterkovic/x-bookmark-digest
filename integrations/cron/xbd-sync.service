@@ -1,0 +1,12 @@
+[Unit]
+Description=Sync X bookmarks into local SQLite + FTS5 archive
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/xbd sync --json
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+PrivateTmp=true

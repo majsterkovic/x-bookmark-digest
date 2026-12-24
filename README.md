@@ -8,8 +8,8 @@ You save posts "for later" and never go back. `xbd` syncs your own X bookmarks i
 - **CLI & scripts** (`xbd`) with a stable, versioned `--json` contract (`schema: 1`).
 - **Automated digests** (`xbd digest`, `xbd send`, `xbd run` for cron / Docker) with any configurable OpenAI-compatible LLM, optional SSRF-safe article reader, and resumable at-least-once delivery to Telegram, a file, or stdout.
 
-> **Status: `v0.2` implemented** (core archive + gap-free sync + FTS5 + CLI `--json` + read-only MCP server + optional LLM digest & Telegram/file/stdout delivery).
-> See [`docs/PLAN.md`](docs/PLAN.md) for the roadmap and
+> **Status: `v0.2` + integrations ready** (core archive + gap-free sync + FTS5 + CLI `--json` + strictly read-only MCP server + optional LLM digest & Telegram/file/stdout delivery + Claude/Hermes/Docker/cron integrations + CI).
+> See [`docs/X_API_SETUP.md`](docs/X_API_SETUP.md) for X Developer Portal setup, [`docs/PLAN.md`](docs/PLAN.md) for the roadmap, and
 > [`docs/superpowers/specs/2026-11-30-x-bookmark-digest-design.md`](docs/superpowers/specs/2026-11-30-x-bookmark-digest-design.md) for the full specification.
 
 ## Quickstart (BYOK)
@@ -65,6 +65,13 @@ uv run xbd run --sink file --dry-run    # sync + summarise only (does not delive
 1. **Layer 1 (`v0.1` — X API keys only):** gap-free incremental `sync` via official X API (OAuth 1.0a, owned reads), including `note_tweet`, quoted & replied-to tweets, `article`, links, and media `alt_text`, stored in local SQLite + FTS5 (`list`, `search`, `get`, `mark`, `export`, `status`, `mcp`).
 2. **Layer 2 (`v0.2` — optional LLM & delivery):** configurable OpenAI-compatible `Summariser` (zero tools, prompt-injection guards, systemic vs per-item error isolation), optional SSRF-safe `HttpReader`, Telegram HTML (`<= 4096`) / Markdown / Text renderers, and resumable per-chunk `digest_messages` delivery.
 
+## Integrations (`integrations/`)
+
+- **Claude Desktop / Claude Code:** [`integrations/claude/SKILL.md`](integrations/claude/SKILL.md) and [`integrations/claude/mcp-config.example.json`](integrations/claude/mcp-config.example.json)
+- **Hermes Agent:** [`integrations/hermes/README.md`](integrations/hermes/README.md) (strictly read-only MCP)
+- **Cron & systemd:** [`integrations/cron/crontab.example`](integrations/cron/crontab.example), [`xbd-sync.service`](integrations/cron/xbd-sync.service), [`xbd-sync.timer`](integrations/cron/xbd-sync.timer)
+- **Docker:** [`Dockerfile`](Dockerfile) (non-root UID 10001) and [`integrations/docker/compose.example.yaml`](integrations/docker/compose.example.yaml)
+
 ## License
 
-MIT.
+MIT — see [`LICENSE`](LICENSE).

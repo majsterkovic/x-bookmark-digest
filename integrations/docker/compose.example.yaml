@@ -1,0 +1,40 @@
+# Example standalone Docker Compose for one-shot cron runs (`docker compose run --rm xbd ...`)
+# Security notes:
+# - Runs as non-root UID 10001 with read-only root filesystem and all Linux caps dropped.
+# - Keep XBD_READER_ENABLED=false if this container shares a Docker network with internal
+#   services (e.g. LiteLLM, databases, or docker-socket-proxy).
+services:
+  xbd:
+    build: ../..
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m
+    environment:
+      XBD_DATA_DIR: /data
+      XBD_READER_ENABLED: "false"
+      XBD_INITIAL_PAGE_SIZE: "15"
+      XBD_MAX_READS: "100"
+      XBD_DAILY_MAX_READS: "500"
+      # Provide secrets via your secret manager or env_file (never commit real keys):
+      # X_CONSUMER_KEY: ...
+      # X_CONSUMER_SECRET: ...
+      # X_ACCESS_TOKEN: ...
+      # X_ACCESS_TOKEN_SECRET: ...
+      # XBD_OPENAI_BASE_URL: ...
+      # XBD_OPENAI_API_KEY: ...
+      # XBD_MODEL: ...
+      # XBD_DIGEST_LANGUAGE: pl
+      # XBD_DIGEST_FOCUS: "AI, semiconductors, software engineering"
+      # XBD_TELEGRAM_BOT_TOKEN: ...
+      # XBD_TELEGRAM_CHAT_ID: ...
+    volumes:
+      - xbd_data:/data
+    command: ["run", "--sink", "telegram", "--json"]
+
+volumes:
+  xbd_data:

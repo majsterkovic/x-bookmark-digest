@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "x-bookmarks": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--project",
+        "/path/to/x-bookmark-digest",
+        "xbd",
+        "mcp"
+      ]
+    }
+  }
+}

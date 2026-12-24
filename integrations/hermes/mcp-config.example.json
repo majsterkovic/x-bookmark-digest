@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "x-bookmarks": {
+      "command": "xbd",
+      "args": [
+        "mcp",
+        "--data-dir",
+        "/path/to/data"
+      ]
+    }
+  }
+}

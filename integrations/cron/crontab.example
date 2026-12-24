@@ -1,0 +1,11 @@
+# One-time baseline import (run manually ONCE before enabling cron!):
+#   xbd sync --limit 25          # or --seed / --full
+#
+# NEVER put --limit N in a recurring cron job expecting a baseline reset —
+# once initialized, plain `xbd sync` or `xbd run` handles incremental gap-free sync.
+
+# Option A: Archive-only sync every 6 hours (for Claude / Hermes / MCP users)
+0 */6 * * * /usr/local/bin/xbd sync --json >> /var/log/xbd-sync.log 2>&1
+
+# Option B: Daily automated LLM digest to Telegram at 08:00
+# 0 8 * * * /usr/local/bin/xbd run --sink telegram --json >> /var/log/xbd-run.log 2>&1
