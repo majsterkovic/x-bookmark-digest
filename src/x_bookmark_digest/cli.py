@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import sys
@@ -80,8 +81,8 @@ def _send_error_alert(cfg: AppConfig, sink_name: str, exc: XbdError) -> None:
         sink = _build_sink(cfg, sink_name)
     except Exception:
         return
-    safe_msg = redact_secrets(exc.message, cfg.secret_values())
-    body = f"<b>xbd run alert [{exc.code}]</b>\n{safe_msg}"
+    safe_msg = html.escape(redact_secrets(exc.message, cfg.secret_values()))
+    body = f"<b>xbd run alert [{html.escape(exc.code)}]</b>\n{safe_msg}"
     try:
         sink.deliver_chunk(body, digest_id="alert", seq=0)
     except Exception:
@@ -89,6 +90,23 @@ def _send_error_alert(cfg: AppConfig, sink_name: str, exc: XbdError) -> None:
     finally:
         if hasattr(sink, "close"):
             sink.close()
+
+
+def _merge_env_lines(existing_text: str, updates: dict[str, str]) -> str:
+    """Update only the specified keys in a .env file while preserving other keys/comments."""
+    remaining = dict(updates)
+    out_lines: list[str] = []
+    for raw_line in existing_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in remaining:
+                out_lines.append(f"{key}={remaining.pop(key)}")
+                continue
+        out_lines.append(raw_line)
+    for key, val in remaining.items():
+        out_lines.append(f"{key}={val}")
+    return "\n".join(out_lines).rstrip("\n") + "\n"
 
 
 def _today_utc() -> str:
@@ -203,8 +221,6 @@ def cmd_init(
     try:
         cfg = _load_cfg(data_dir=data_dir, config_path=config, env_file=env_file)
         target_env = env_file or (cfg.config_dir / ".env")
-        target_env.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(target_env.parent, 0o700)
 
         if not quiet and not json_out:
             typer.echo(
@@ -220,31 +236,52 @@ def cmd_init(
         if not all((ck, cs, at, ats)):
             raise ConfigError("All four X OAuth 1.0a credentials are required.")
 
-        tmp_path = target_env.with_suffix(".env.tmp")
-        fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        try:
-            content = (
-                f"X_CONSUMER_KEY={ck}\n"
-                f"X_CONSUMER_SECRET={cs}\n"
-                f"X_ACCESS_TOKEN={at}\n"
-                f"X_ACCESS_TOKEN_SECRET={ats}\n"
-            )
-            os.write(fd, content.encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.replace(tmp_path, target_env)
-        os.chmod(target_env, 0o600)
-
+        # Verify BEFORE overwriting existing credentials unless --skip-check
         verified_user: dict[str, Any] | None = None
         if not skip_check:
-            cfg_after = _load_cfg(data_dir=data_dir, config_path=config, env_file=target_env)
-            source = _build_source(cfg_after)
+            cfg_probe = load_config(
+                env={
+                    **os.environ,
+                    "X_CONSUMER_KEY": ck,
+                    "X_CONSUMER_SECRET": cs,
+                    "X_ACCESS_TOKEN": at,
+                    "X_ACCESS_TOKEN_SECRET": ats,
+                },
+                config_path=config,
+                env_file=env_file,
+                cli_overrides={"data_dir": data_dir} if data_dir is not None else None,
+            )
+            source = _build_source(cfg_probe)
             try:
                 me = source.get_me()
             finally:
                 if hasattr(source, "close"):
                     source.close()
             verified_user = {"user_id": me.id, "username": me.username}
+
+        target_env.parent.mkdir(parents=True, exist_ok=True)
+        if env_file is None:
+            os.chmod(target_env.parent, 0o700)
+
+        existing_text = target_env.read_text(encoding="utf-8") if target_env.is_file() else ""
+        merged_content = _merge_env_lines(
+            existing_text,
+            {
+                "X_CONSUMER_KEY": ck,
+                "X_CONSUMER_SECRET": cs,
+                "X_ACCESS_TOKEN": at,
+                "X_ACCESS_TOKEN_SECRET": ats,
+            },
+        )
+
+        tmp_path = target_env.with_suffix(".env.tmp")
+        fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, merged_content.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, target_env)
+        os.chmod(target_env, 0o600)
 
         data = {"env_path": str(target_env), "verified": verified_user}
         if json_out:
@@ -789,6 +826,12 @@ def cmd_send(
     sink: Annotated[
         str, typer.Option("--sink", help="Delivery sink: telegram|file|stdout")
     ] = "stdout",
+    discard_pending: Annotated[
+        bool,
+        typer.Option(
+            "--discard-pending", help="Discard an unfinished pending digest for this sink."
+        ),
+    ] = False,
     json_out: JsonOpt = False,
     data_dir: DataDirOpt = None,
     config: ConfigOpt = None,
@@ -801,9 +844,30 @@ def cmd_send(
     try:
         cfg = _load_cfg(data_dir=data_dir, config_path=config, env_file=env_file)
         secrets = cfg.secret_values()
-        sink_adapter = _build_sink(cfg, sink)
+        captured_stdout: list[str] = []
+        if json_out and sink == "stdout":
+            sink_adapter: Sink = StdoutSink(writer=captured_stdout.append)
+        else:
+            sink_adapter = _build_sink(cfg, sink)
         try:
             with file_lock(cfg.lock_path), SqliteStore(cfg.db_path) as store:
+                if discard_pending:
+                    discarded_id = store.discard_pending_digest(sink)
+                    data = {"discarded_digest_id": discarded_id, "sink": sink}
+                    if json_out:
+                        _emit_json(
+                            command="send",
+                            status="ok" if discarded_id else "empty",
+                            data=data,
+                        )
+                    elif not quiet:
+                        typer.echo(
+                            f"Discarded pending digest {discarded_id}"
+                            if discarded_id
+                            else f"No pending digest for sink {sink}."
+                        )
+                    return
+
                 res = run_send(
                     store,
                     sink_name=sink,
@@ -816,7 +880,7 @@ def cmd_send(
                 sink_adapter.close()
 
         duration_ms = int((time.monotonic() - t0) * 1000)
-        data = {
+        data: dict[str, Any] = {
             "digest_id": res.digest_id,
             "sink": res.sink,
             "chunks_sent": res.chunks_sent,
@@ -824,6 +888,8 @@ def cmd_send(
             "entries_count": res.entries_count,
             "skipped_count": res.skipped_count,
         }
+        if captured_stdout:
+            data["chunks"] = captured_stdout
         if json_out:
             _emit_json(
                 command="send",
@@ -886,7 +952,13 @@ def cmd_run(
         source = _build_source(cfg)
         summariser = _build_summariser(cfg)
         reader = _build_reader(cfg)
-        sink_adapter = None if dry_run else _build_sink(cfg, sink)
+        captured_stdout: list[str] = []
+        if dry_run:
+            sink_adapter: Sink | None = None
+        elif json_out and sink == "stdout":
+            sink_adapter = StdoutSink(writer=captured_stdout.append)
+        else:
+            sink_adapter = _build_sink(cfg, sink)
         try:
             with file_lock(cfg.lock_path), SqliteStore(cfg.db_path) as store:
                 sync_res = run_sync(
@@ -929,6 +1001,8 @@ def cmd_run(
                         "entries_count": send_res.entries_count,
                         "skipped_count": send_res.skipped_count,
                     }
+                    if captured_stdout:
+                        send_data["chunks"] = captured_stdout
         finally:
             for resource in (source, summariser, reader, sink_adapter):
                 if resource is not None and hasattr(resource, "close"):

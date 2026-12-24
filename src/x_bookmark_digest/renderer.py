@@ -3,25 +3,29 @@
 from __future__ import annotations
 
 import html
-import re
 from collections.abc import Mapping, Sequence
 
 from x_bookmark_digest.models import Bookmark, Entry
 
 _PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_MAX_RENDER_SUMMARY = 800
+_MAX_RENDER_WHY = 300
+
+
+def _clamp(text: str, limit: int) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _safe_md(text: str) -> str:
+    """Neutralize Markdown image embeds so untrusted text cannot trigger remote image fetches."""
+    return text.replace("![", r"\![")
 
 
 def sort_entries(entries: Sequence[Entry], bookmarks: Mapping[str, Bookmark]) -> list[Entry]:
     """Sort deterministically: priority (high > medium > low), created_at DESC, id DESC."""
-
-    def _key(entry: Entry) -> tuple[int, str, str]:
-        bm = bookmarks.get(entry.bookmark_id)
-        created = bm.created_at if bm else ""
-        # Invert strings for descending sort? Better: sort in 2 stable passes!
-        return (_PRIORITY_RANK[entry.priority], created, entry.bookmark_id)
-
-    # Stable multi-pass sort: id DESC, created_at DESC, priority ASC
     by_id = sorted(entries, key=lambda e: e.bookmark_id, reverse=True)
     by_created = sorted(
         by_id,
@@ -45,43 +49,17 @@ def split_top_and_rest(
     return top, rest
 
 
-def _split_oversized_block(block: str, max_len: int) -> list[str]:
-    if len(block) <= max_len:
-        return [block]
-    sentences = _SENTENCE_SPLIT_RE.split(block)
-    chunks: list[str] = []
-    buf = ""
-    for sent in sentences:
-        candidate = f"{buf} {sent}".strip() if buf else sent
-        if len(candidate) <= max_len:
-            buf = candidate
-        else:
-            if buf:
-                chunks.append(buf)
-                buf = ""
-            if len(sent) <= max_len:
-                buf = sent
-            else:
-                # Hard slice fallback if a single sentence has no punctuation
-                for start in range(0, len(sent), max_len):
-                    chunks.append(sent[start : start + max_len])
-    if buf:
-        chunks.append(buf)
-    return chunks
-
-
 def _pack_blocks(blocks: Sequence[str], *, max_len: int) -> list[str]:
     chunks: list[str] = []
     current = ""
-    for raw_block in blocks:
-        for block in _split_oversized_block(raw_block, max_len):
-            candidate = f"{current}\n\n{block}" if current else block
-            if len(candidate) <= max_len:
-                current = candidate
-            else:
-                if current:
-                    chunks.append(current)
-                current = block
+    for block in blocks:
+        candidate = f"{current}\n\n{block}" if current else block
+        if len(candidate) <= max_len:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = block
     if current:
         chunks.append(current)
     return chunks or [""]
@@ -109,7 +87,10 @@ def render_telegram_html(
     language: str = "en",
     max_len: int = 4096,
 ) -> list[str]:
-    """Render digest as escaped Telegram HTML chunks (<= max_len chars each)."""
+    """Render digest as valid, balanced Telegram HTML chunks (<= max_len chars each).
+
+    Text is clamped BEFORE HTML wrapping so tags are never sliced mid-element.
+    """
     ordered = sort_entries(entries, bookmarks)
     top, rest = split_top_and_rest(ordered, top_n=top_n)
 
@@ -127,14 +108,26 @@ def render_telegram_html(
             author = f"@{bm.author.username}" if bm else entry.bookmark_id
             url = bm.url if bm else f"https://x.com/i/web/status/{entry.bookmark_id}"
             ctx = html.escape(_bookmark_context_note(bm))
-            tags = " ".join(f"#{html.escape(t.lstrip('#'))}" for t in entry.tags)
+            tags = " ".join(f"#{html.escape(_clamp(t.lstrip('#'), 40))}" for t in entry.tags[:3])
             tag_line = f"\n<i>{tags}</i>" if tags else ""
-            blocks.append(
+            summary_html = html.escape(_clamp(entry.summary, _MAX_RENDER_SUMMARY))
+            why_html = html.escape(_clamp(entry.why_it_matters, _MAX_RENDER_WHY))
+            block = (
                 f"<b>[{html.escape(entry.priority.upper())}] {html.escape(author)}</b>{ctx}\n"
-                f"{html.escape(entry.summary)}\n"
-                f"<i>Why:</i> {html.escape(entry.why_it_matters)}{tag_line}\n"
+                f"{summary_html}\n"
+                f"<i>Why:</i> {why_html}{tag_line}\n"
                 f'<a href="{html.escape(url, quote=True)}">Open on X</a>'
             )
+            if len(block) > max_len:
+                # Re-clamp summary tightly before wrapping so HTML tags stay balanced
+                budget = max(100, max_len - 400)
+                summary_html = html.escape(_clamp(entry.summary, budget))
+                block = (
+                    f"<b>[{html.escape(entry.priority.upper())}] {html.escape(author)}</b>{ctx}\n"
+                    f"{summary_html}\n"
+                    f'<a href="{html.escape(url, quote=True)}">Open on X</a>'
+                )
+            blocks.append(block)
 
     if rest:
         blocks.append("<b>More</b>")
@@ -142,8 +135,9 @@ def render_telegram_html(
             bm = bookmarks.get(entry.bookmark_id)
             author = f"@{bm.author.username}" if bm else entry.bookmark_id
             url = bm.url if bm else f"https://x.com/i/web/status/{entry.bookmark_id}"
+            summary_html = html.escape(_clamp(entry.summary, 280))
             blocks.append(
-                f"• <b>{html.escape(author)}</b>: {html.escape(entry.summary)} "
+                f"• <b>{html.escape(author)}</b>: {summary_html} "
                 f'(<a href="{html.escape(url, quote=True)}">X</a>)'
             )
 
@@ -154,7 +148,7 @@ def render_telegram_html(
             blocks.append(
                 f'• <a href="{html.escape(bm.url, quote=True)}">'
                 f"@{html.escape(bm.author.username)} ({html.escape(bm.id)})</a> — "
-                f"{html.escape(err[:140])}"
+                f"{html.escape(_clamp(err, 140))}"
             )
 
     return _pack_blocks(blocks, max_len=max_len)
@@ -187,10 +181,10 @@ def render_markdown(
             author = f"@{bm.author.username}" if bm else entry.bookmark_id
             url = bm.url if bm else f"https://x.com/i/web/status/{entry.bookmark_id}"
             ctx = _bookmark_context_note(bm)
-            tags = " ".join(f"#{t.lstrip('#')}" for t in entry.tags)
+            tags = " ".join(f"#{t.lstrip('#')}" for t in entry.tags[:3])
             lines.append(f"### [{entry.priority.upper()}] {author}{ctx}")
-            lines.append(entry.summary)
-            lines.append(f"- **Why:** {entry.why_it_matters}")
+            lines.append(_safe_md(_clamp(entry.summary, _MAX_RENDER_SUMMARY)))
+            lines.append(f"- **Why:** {_safe_md(_clamp(entry.why_it_matters, _MAX_RENDER_WHY))}")
             if tags:
                 lines.append(f"- **Tags:** {tags}")
             lines.append(f"- **Link:** {url}")
@@ -203,7 +197,7 @@ def render_markdown(
             bm = bookmarks.get(entry.bookmark_id)
             author = f"@{bm.author.username}" if bm else entry.bookmark_id
             url = bm.url if bm else f"https://x.com/i/web/status/{entry.bookmark_id}"
-            lines.append(f"- **{author}**: {entry.summary} ({url})")
+            lines.append(f"- **{author}**: {_safe_md(_clamp(entry.summary, 280))} ({url})")
         lines.append("")
 
     if skipped:
@@ -211,7 +205,7 @@ def render_markdown(
         lines.append(f"## {unproc_title}")
         lines.append("")
         for bm, err in skipped:
-            lines.append(f"- @{bm.author.username} ({bm.url}) — {err[:140]}")
+            lines.append(f"- @{bm.author.username} ({bm.url}) — {_safe_md(_clamp(err, 140))}")
         lines.append("")
 
     return ["\n".join(lines).rstrip() + "\n"]
@@ -242,8 +236,8 @@ def render_text(
         author = f"@{bm.author.username}" if bm else entry.bookmark_id
         url = bm.url if bm else f"https://x.com/i/web/status/{entry.bookmark_id}"
         lines.append(f"[{entry.priority.upper()}] {author}{_bookmark_context_note(bm)}")
-        lines.append(entry.summary)
-        lines.append(f"Why: {entry.why_it_matters}")
+        lines.append(_clamp(entry.summary, _MAX_RENDER_SUMMARY))
+        lines.append(f"Why: {_clamp(entry.why_it_matters, _MAX_RENDER_WHY)}")
         lines.append(f"Link: {url}")
         lines.append("")
 
@@ -253,14 +247,14 @@ def render_text(
             bm = bookmarks.get(entry.bookmark_id)
             author = f"@{bm.author.username}" if bm else entry.bookmark_id
             url = bm.url if bm else f"https://x.com/i/web/status/{entry.bookmark_id}"
-            lines.append(f"- {author}: {entry.summary} ({url})")
+            lines.append(f"- {author}: {_clamp(entry.summary, 280)} ({url})")
         lines.append("")
 
     if skipped:
         unproc_title = "Nieprzetworzone" if language.lower().startswith("pl") else "Unprocessed"
         lines.append(f"{unproc_title}:")
         for bm, err in skipped:
-            lines.append(f"- @{bm.author.username} ({bm.url}) — {err[:140]}")
+            lines.append(f"- @{bm.author.username} ({bm.url}) — {_clamp(err, 140)}")
         lines.append("")
 
     return ["\n".join(lines).rstrip() + "\n"]

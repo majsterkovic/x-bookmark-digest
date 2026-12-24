@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from x_bookmark_digest.errors import ConfigError
 from x_bookmark_digest.models import (
     Author,
     Bookmark,
@@ -180,24 +181,44 @@ def _utc_now() -> str:
 class SqliteStore:
     """SQLite + FTS5 implementation of ArchiveStore + DigestStore (file or `:memory:`)."""
 
-    def __init__(self, path: Path | str) -> None:
+    def __init__(self, path: Path | str, *, read_only: bool = False) -> None:
         self._path = path
+        self._read_only = read_only
         self._is_memory = str(path) == ":memory:"
         if not self._is_memory:
             db_path = Path(path)
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-            existed = db_path.exists()
-            self._conn = sqlite3.connect(str(db_path))
-            if not existed:
-                os.chmod(db_path, 0o600)
+            if read_only:
+                if not db_path.is_file():
+                    raise FileNotFoundError(f"Archive database does not exist: {db_path}")
+                self._conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            else:
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                existed = db_path.exists()
+                self._conn = sqlite3.connect(str(db_path))
+                if not existed:
+                    os.chmod(db_path, 0o600)
         else:
             self._conn = sqlite3.connect(":memory:")
 
         self._conn.row_factory = sqlite3.Row
-        if not self._is_memory:
+        if not self._is_memory and not read_only:
             self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
-        self._init_or_migrate_schema()
+        if read_only:
+            self._verify_schema_version_ro()
+        else:
+            self._init_or_migrate_schema()
+
+    def _verify_schema_version_ro(self) -> None:
+        ver_row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()
+        version = int(ver_row["value"]) if ver_row is not None else 1
+        if version > int(SCHEMA_VERSION):
+            raise ConfigError(
+                f"Database schema_version={version} is newer than supported ({SCHEMA_VERSION}). "
+                "Upgrade x-bookmark-digest."
+            )
 
     def _init_or_migrate_schema(self) -> None:
         meta_exists = (
@@ -213,12 +234,21 @@ class SqliteStore:
                     "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
                     ("schema_version", SCHEMA_VERSION),
                 )
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO meta(key, value) VALUES ('digest_activated_at', ?)",
+                    ("1970-01-01T00:00:00Z",),
+                )
             return
 
         ver_row = self._conn.execute(
             "SELECT value FROM meta WHERE key = 'schema_version'"
         ).fetchone()
         version = int(ver_row["value"]) if ver_row is not None else 1
+        if version > int(SCHEMA_VERSION):
+            raise ConfigError(
+                f"Database schema_version={version} is newer than supported ({SCHEMA_VERSION}). "
+                "Upgrade x-bookmark-digest."
+            )
         if version < 2:
             self._migrate_v1_to_v2()
 
@@ -267,6 +297,18 @@ class SqliteStore:
             )
 
     def _insert_fts_row(self, bookmark: Bookmark) -> None:
+        x_art_title = ""
+        x_art_text = ""
+        if isinstance(bookmark.x_article, dict):
+            x_art_title = str(bookmark.x_article.get("title") or "")
+            x_art_text = str(
+                bookmark.x_article.get("plain_text")
+                or bookmark.x_article.get("text")
+                or bookmark.x_article.get("preview_text")
+                or ""
+            )
+        art_title = bookmark.article_title or x_art_title
+        art_text = bookmark.article_text or x_art_text
         self._conn.execute(
             """
             INSERT INTO bookmarks_fts (
@@ -284,8 +326,8 @@ class SqliteStore:
                 normalize_fts_text(bookmark.replied_to.text if bookmark.replied_to else ""),
                 normalize_fts_text(_media_alt_for_fts(bookmark.media)),
                 normalize_fts_text(_links_for_fts(bookmark.links)),
-                normalize_fts_text(bookmark.article_title or ""),
-                normalize_fts_text(bookmark.article_text or ""),
+                normalize_fts_text(art_title),
+                normalize_fts_text(art_text),
             ),
         )
 
@@ -337,6 +379,12 @@ class SqliteStore:
 
     def count_bookmarks(self) -> int:
         row = self._conn.execute("SELECT COUNT(*) AS c FROM bookmarks").fetchone()
+        return int(row["c"])
+
+    def count_anchored_bookmarks(self) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM bookmarks WHERE anchored = 1"
+        ).fetchone()
         return int(row["c"])
 
     def counts_by_state(self) -> dict[str, int]:
@@ -447,6 +495,9 @@ class SqliteStore:
             for k, v in (
                 ("gap_open", "0"),
                 ("incomplete_next_token", ""),
+                ("incomplete_next_seq", ""),
+                ("incomplete_initial_state", ""),
+                ("incomplete_mode", ""),
                 ("last_complete_sync_at", completed_at),
             ):
                 self._conn.execute(
@@ -565,28 +616,31 @@ class SqliteStore:
             params.append(state)
         where = " AND ".join(clauses)
 
-        total_row = self._conn.execute(
-            f"""
-            SELECT COUNT(*) AS c
-            FROM bookmarks_fts
-            JOIN bookmarks b ON b.id = bookmarks_fts.bookmark_id
-            WHERE {where}
-            """,
-            params,
-        ).fetchone()
-        total = int(total_row["c"])
+        try:
+            total_row = self._conn.execute(
+                f"""
+                SELECT COUNT(*) AS c
+                FROM bookmarks_fts
+                JOIN bookmarks b ON b.id = bookmarks_fts.bookmark_id
+                WHERE {where}
+                """,
+                params,
+            ).fetchone()
+            total = int(total_row["c"])
 
-        rows = self._conn.execute(
-            f"""
-            SELECT b.*
-            FROM bookmarks_fts
-            JOIN bookmarks b ON b.id = bookmarks_fts.bookmark_id
-            WHERE {where}
-            ORDER BY bm25(bookmarks_fts), b.sync_seq DESC
-            LIMIT ? OFFSET ?
-            """,
-            [*params, limit, offset],
-        ).fetchall()
+            rows = self._conn.execute(
+                f"""
+                SELECT b.*
+                FROM bookmarks_fts
+                JOIN bookmarks b ON b.id = bookmarks_fts.bookmark_id
+                WHERE {where}
+                ORDER BY bm25(bookmarks_fts), b.sync_seq DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            raise ConfigError(f"Invalid FTS5 search query: {exc}") from exc
         return [self._row_to_bookmark(r) for r in rows], total
 
     def mark_bookmarks(self, ids: Sequence[str], state: UserState) -> tuple[list[str], list[str]]:
@@ -648,7 +702,7 @@ class SqliteStore:
             SELECT b.*
             FROM digest_items di
             JOIN bookmarks b ON b.id = di.bookmark_id
-            WHERE di.status IN ('pending', 'failed')
+            WHERE di.status IN ('pending', 'failed') AND b.user_state = 'unread'
             ORDER BY b.sync_seq DESC, b.id DESC
             """
         ).fetchall()
@@ -705,7 +759,9 @@ class SqliteStore:
             SELECT di.entry_json
             FROM digest_items di
             JOIN bookmarks b ON b.id = di.bookmark_id
-            WHERE di.status = 'summarised' AND di.entry_json IS NOT NULL
+            WHERE di.status = 'summarised'
+              AND di.entry_json IS NOT NULL
+              AND b.user_state = 'unread'
             ORDER BY b.created_at DESC, b.id DESC
             """
         ).fetchall()
@@ -716,7 +772,7 @@ class SqliteStore:
             SELECT b.*, di.last_error
             FROM digest_items di
             JOIN bookmarks b ON b.id = di.bookmark_id
-            WHERE di.status = 'skipped'
+            WHERE di.status = 'skipped' AND b.user_state = 'unread'
             ORDER BY b.sync_seq DESC, b.id DESC
             """
         ).fetchall()
@@ -834,6 +890,16 @@ class SqliteStore:
                 """,
                 (delivered_at, remote_id, digest_id, seq),
             )
+
+    def discard_pending_digest(self, sink: str) -> str | None:
+        """Delete an unfinished pending digest for `sink` so a fresh one can be built."""
+        rec = self.get_pending_digest(sink)
+        if rec is None:
+            return None
+        with self._conn:
+            self._conn.execute("DELETE FROM digest_messages WHERE digest_id = ?", (rec.id,))
+            self._conn.execute("DELETE FROM digests WHERE id = ?", (rec.id,))
+        return rec.id
 
     def finalize_digest_delivered(self, digest_id: str, delivered_at: str) -> None:
         """Atomically mark digest delivered and close all its summarised & skipped items."""

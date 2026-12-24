@@ -61,7 +61,10 @@ def _process_one(
     read_res: ReadResult | None = None
     enriched = bm
     if run_reader and bm.article_text is None:
-        read_res = reader.read(bm)
+        try:
+            read_res = reader.read(bm)
+        except Exception:
+            read_res = ReadResult(title=None, text=None, read_depth="partial")
         if read_res.text is not None:
             enriched = bm.model_copy(
                 update={
@@ -105,6 +108,9 @@ def run_digest(
     result = DigestBuildResult(enqueued=enqueued)
     system_error: LlmSystemError | None = None
 
+    item_errors_in_batch = 0
+    last_item_error: str | None = None
+
     if pending:
         workers = max(1, min(concurrency, len(pending)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -123,6 +129,8 @@ def run_digest(
                         system_error = err
                     continue
                 if isinstance(err, LlmItemError):
+                    item_errors_in_batch += 1
+                    last_item_error = err.message
                     new_state = store.record_digest_item_failure(
                         bm.id,
                         err.message,
@@ -144,6 +152,19 @@ def run_digest(
                 result.summarised += 1
                 result.input_tokens += summ_res.input_tokens
                 result.output_tokens += summ_res.output_tokens
+
+    # Circuit breaker: if a batch of >=3 items ALL failed with LlmItemError and 0 succeeded,
+    # flag as systemic misconfiguration (e.g. bad MODEL returning 400 on every request).
+    if (
+        system_error is None
+        and len(pending) >= 3
+        and result.summarised == 0
+        and item_errors_in_batch == len(pending)
+    ):
+        system_error = LlmSystemError(
+            f"All {len(pending)} bookmarks failed LLM validation ({last_item_error}); "
+            "check MODEL and OPENAI_BASE_URL configuration."
+        )
 
     if system_error is not None:
         raise system_error

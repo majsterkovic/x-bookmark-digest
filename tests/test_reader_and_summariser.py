@@ -172,7 +172,7 @@ def test_summariser_sends_no_tools_uses_focus_and_repairs_invalid_json_once() ->
 
     assert len(seen_bodies) == 2
     assert "semiconductors, AI" in seen_bodies[0]["messages"][0]["content"]
-    assert "<bookmark>" in seen_bodies[0]["messages"][1]["content"]
+    assert "<bookmark_" in seen_bodies[0]["messages"][1]["content"]
     assert res.entry.priority == "high"
     assert res.entry.related == []
     assert res.entry.article_used is True

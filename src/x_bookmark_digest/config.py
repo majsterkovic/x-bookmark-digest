@@ -300,8 +300,13 @@ def load_config(
             raise ConfigError(f"Env file not found: {env_file}")
         _apply_mapping(merged, _parse_env_file(env_file))
 
-    # 3. Process environment variables
-    _apply_mapping(merged, {k: v for k, v in environ.items() if k in _ENV_TO_FIELD})
+    # 3. Process environment variables (XBD_* prefixed vars take precedence over bare names)
+    bare_env = {k: v for k, v in environ.items() if k in _ENV_TO_FIELD}
+    _apply_mapping(merged, bare_env)
+    prefixed_env = {
+        k[4:]: v for k, v in environ.items() if k.startswith("XBD_") and k[4:] in _ENV_TO_FIELD
+    }
+    _apply_mapping(merged, prefixed_env)
 
     # 4. CLI overrides
     if cli_overrides:

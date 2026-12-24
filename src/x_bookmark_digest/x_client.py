@@ -15,6 +15,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from x_bookmark_digest import __version__
 from x_bookmark_digest.config import XCredentials
 from x_bookmark_digest.errors import (
     AuthError,
@@ -313,10 +314,10 @@ class XApiSource:
                     params=params,
                     headers={
                         "Authorization": auth_header,
-                        "User-Agent": "x-bookmark-digest/0.1",
+                        "User-Agent": f"x-bookmark-digest/{__version__}",
                     },
                 )
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            except httpx.HTTPError as exc:
                 transient_attempt += 1
                 if transient_attempt >= 3:
                     safe = redact_secrets(str(exc), self._creds.secret_values())
@@ -326,7 +327,13 @@ class XApiSource:
 
             status = response.status_code
             if status == 200:
-                return response.json()
+                try:
+                    data = response.json()
+                except ValueError as exc:
+                    raise TransientError(f"X API returned invalid JSON: {exc}") from exc
+                if not isinstance(data, dict):
+                    raise TransientError("X API returned unexpected non-object JSON")
+                return data
 
             detail = self._safe_error_detail(response)
             if status in (401, 403):

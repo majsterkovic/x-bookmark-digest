@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import html
 import os
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -91,18 +93,19 @@ class TelegramSink:
 
     def deliver_chunk(self, body: str, *, digest_id: str, seq: int) -> DeliveryResult:
         url = f"{self._api_base}/bot{self._cfg.bot_token}/sendMessage"
-        payload = {
+        payload: dict[str, object] = {
             "chat_id": self._cfg.chat_id,
             "text": body,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
         retried_429 = False
+        retried_plain = False
 
         while True:
             try:
                 resp = self._client.post(url, json=payload, timeout=20.0)
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            except httpx.HTTPError as exc:
                 safe = redact_secrets(str(exc), [self._cfg.bot_token])
                 raise DeliveryError(f"Telegram network error on chunk {seq}: {safe}") from exc
 
@@ -116,6 +119,17 @@ class TelegramSink:
                     retried_429 = True
                     self._sleep(float(retry_after))
                     continue
+
+            if resp.status_code == 400 and not retried_plain and payload.get("parse_mode"):
+                # Markup parse error fallback: strip HTML tags and retry once as plain text
+                retried_plain = True
+                plain = html.unescape(re.sub(r"<[^>]+>", "", body))[:4096]
+                payload = {
+                    "chat_id": self._cfg.chat_id,
+                    "text": plain,
+                    "disable_web_page_preview": True,
+                }
+                continue
 
             if resp.status_code != 200:
                 safe = redact_secrets(resp.text[:250], [self._cfg.bot_token])

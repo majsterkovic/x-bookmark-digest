@@ -1,4 +1,4 @@
-"""Optional SSRF-safe article reader (NullReader / HttpReader)."""
+"""Optional SSRF-safe streaming article reader (NullReader / HttpReader)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from typing import Protocol
 
 import httpx
 
+from x_bookmark_digest import __version__
 from x_bookmark_digest.models import Bookmark, ReadDepth
 
 MAX_REDIRECTS = 3
@@ -51,30 +52,52 @@ def _is_public_ip(ip_str: str) -> bool:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
-    return not (
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_multicast
-        or addr.is_reserved
-        or addr.is_unspecified
+    # `is_global` rejects private, loopback, link-local, CGNAT (100.64.0.0/10),
+    # multicast, reserved, and unspecified ranges in one check.
+    return bool(
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_unspecified
     )
 
 
-def _is_safe_url(url: str, dns_resolver: Callable[[str], list[str]]) -> bool:
+def _resolve_safe_ip(url: str, dns_resolver: Callable[[str], list[str]]) -> str | None:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme.lower() not in ("http", "https"):
-        return False
+        return None
     host = parsed.hostname
     if not host:
-        return False
+        return None
     try:
         resolved_ips = dns_resolver(host)
     except Exception:
-        return False
-    if not resolved_ips:
-        return False
-    return all(_is_public_ip(ip) for ip in resolved_ips)
+        return None
+    if not resolved_ips or not all(_is_public_ip(ip) for ip in resolved_ips):
+        return None
+    return resolved_ips[0]
+
+
+def _pin_url_to_ip(url: str, ip: str) -> tuple[str, str, str]:
+    """Rewrite URL host to the validated IP to prevent DNS rebinding."""
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or ""
+    host_header = host if parsed.port is None else f"{host}:{parsed.port}"
+    ip_host = f"[{ip}]" if ":" in ip else ip
+    netloc = ip_host if parsed.port is None else f"{ip_host}:{parsed.port}"
+    pinned = urllib.parse.urlunparse(parsed._replace(netloc=netloc))
+    return pinned, host, host_header
+
+
+def _safe_decode(raw_bytes: bytes, encoding: str | None) -> str:
+    enc = encoding or "utf-8"
+    try:
+        return raw_bytes.decode(enc, errors="replace")
+    except (LookupError, TypeError):
+        return raw_bytes.decode("utf-8", errors="replace")
 
 
 class _SimpleHtmlExtractor(HTMLParser):
@@ -142,7 +165,7 @@ def _first_external_link(bookmark: Bookmark) -> str | None:
 
 
 class HttpReader:
-    """SSRF-protected article fetcher for the first external link in a bookmark."""
+    """SSRF-protected streaming article fetcher for the first external link."""
 
     def __init__(
         self,
@@ -155,7 +178,11 @@ class HttpReader:
         self._max_chars = max_chars
         self._timeout = timeout
         self._owns_client = client is None
-        self._client = client or httpx.Client(timeout=timeout, follow_redirects=False)
+        self._client = client or httpx.Client(
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+        )
         self._dns_resolver = dns_resolver
 
     def close(self) -> None:
@@ -174,48 +201,66 @@ class HttpReader:
             return ReadResult(title=None, text=None, read_depth="partial")
 
         current_url = url
-        response: httpx.Response | None = None
         for _ in range(MAX_REDIRECTS + 1):
-            if not _is_safe_url(current_url, self._dns_resolver):
+            validated_ip = _resolve_safe_ip(current_url, self._dns_resolver)
+            if validated_ip is None:
                 return ReadResult(title=None, text=None, read_depth="partial")
+
+            headers = {"User-Agent": f"x-bookmark-digest/{__version__}"}
+            extensions: dict[str, object] = {}
+            req_url = current_url
+            if self._owns_client:
+                # Pin connection to the already-validated IP to prevent DNS rebinding
+                req_url, orig_host, host_header = _pin_url_to_ip(current_url, validated_ip)
+                headers["Host"] = host_header
+                if current_url.lower().startswith("https://"):
+                    extensions["sni_hostname"] = orig_host
+
             try:
-                resp = self._client.get(
-                    current_url,
-                    headers={"User-Agent": "x-bookmark-digest/0.2"},
+                with self._client.stream(
+                    "GET",
+                    req_url,
+                    headers=headers,
+                    extensions=extensions,
                     follow_redirects=False,
                     timeout=self._timeout,
-                )
+                ) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get(
+                        "location"
+                    ):
+                        current_url = urllib.parse.urljoin(current_url, resp.headers["location"])
+                        continue
+
+                    if resp.status_code != 200:
+                        return ReadResult(title=None, text=None, read_depth="partial")
+
+                    ctype = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    if ctype not in ("text/html", "text/plain"):
+                        return ReadResult(title=None, text=None, read_depth="partial")
+
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes():
+                        remaining = MAX_BODY_BYTES - len(buf)
+                        if remaining <= 0:
+                            break
+                        buf.extend(chunk[:remaining])
+                        if len(buf) >= MAX_BODY_BYTES:
+                            break
+
+                    decoded = _safe_decode(bytes(buf), resp.encoding)
+                    if ctype == "text/html":
+                        title, text = _extract_html_content(decoded)
+                    else:
+                        title, text = None, decoded.strip()
+
+                    if not text:
+                        return ReadResult(title=title, text=None, read_depth="partial")
+                    return ReadResult(
+                        title=title[:300] if title else None,
+                        text=text[: self._max_chars],
+                        read_depth="full",
+                    )
             except Exception:
                 return ReadResult(title=None, text=None, read_depth="partial")
 
-            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
-                current_url = urllib.parse.urljoin(current_url, resp.headers["location"])
-                continue
-            response = resp
-            break
-
-        if response is None or response.status_code != 200:
-            return ReadResult(title=None, text=None, read_depth="partial")
-
-        ctype = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if ctype not in ("text/html", "text/plain"):
-            return ReadResult(title=None, text=None, read_depth="partial")
-
-        raw_bytes = response.content[: MAX_BODY_BYTES + 1]
-        if len(raw_bytes) > MAX_BODY_BYTES:
-            raw_bytes = raw_bytes[:MAX_BODY_BYTES]
-        decoded = raw_bytes.decode(response.encoding or "utf-8", errors="replace")
-
-        if ctype == "text/html":
-            title, text = _extract_html_content(decoded)
-        else:
-            title, text = None, decoded.strip()
-
-        if not text:
-            return ReadResult(title=title, text=None, read_depth="partial")
-
-        return ReadResult(
-            title=title[:300] if title else None,
-            text=text[: self._max_chars],
-            read_depth="full",
-        )
+        return ReadResult(title=None, text=None, read_depth="partial")

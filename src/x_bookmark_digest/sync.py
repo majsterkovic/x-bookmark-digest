@@ -18,6 +18,7 @@ from x_bookmark_digest.x_client import BookmarkSource, InvalidPaginationTokenErr
 
 EST_COST_PER_READ_USD = 0.001
 _SEQ_STRIDE = 100_000
+_MAX_CONSECUTIVE_EMPTY_PAGES = 5
 
 
 @dataclass(frozen=True)
@@ -95,27 +96,43 @@ def run_sync(
         store.set_meta("x_user_id", user_id)
         store.set_meta("x_username", me.username)
 
-    initial_state: UserState = "read" if opts.seed else "unread"
-    is_baseline_limit = opts.limit is not None
+    gap_open_before = store.get_meta("gap_open") == "1"
+    saved_token = store.get_meta("incomplete_next_token") or None
+    saved_mode = store.get_meta("incomplete_mode") or ""
+    saved_initial_state = store.get_meta("incomplete_initial_state") or ""
+
+    # Baseline --limit N ONLY applies to a genuinely empty DB!
+    # On a non-empty DB, --limit N acts strictly as a read cap (never closes a gap).
+    is_baseline_limit = is_empty_db and (opts.limit is not None)
+
+    resuming_token = bool(gap_open_before and saved_token and not is_baseline_limit)
+    resuming_bulk = resuming_token and saved_mode in ("full", "seed")
+
+    if resuming_token and saved_initial_state in ("unread", "read"):
+        initial_state: UserState = saved_initial_state  # type: ignore[assignment]
+    else:
+        initial_state = "read" if opts.seed else "unread"
+
+    active_mode = (
+        saved_mode
+        if resuming_token and saved_mode
+        else ("seed" if opts.seed else ("full" if opts.full else "incremental"))
+    )
+    ignore_anchored_stop = opts.full or opts.seed or resuming_bulk
 
     # Determine run read cap:
-    # - --limit N caps total reads to N
-    # - --full (or --seed without --limit) ignores default max_reads unless explicitly overridden
     if opts.limit is not None:
         run_cap: int | None = opts.limit
-    elif (opts.full or opts.seed) and not opts.max_reads_explicit:
+    elif (opts.full or opts.seed or resuming_bulk) and not opts.max_reads_explicit:
         run_cap = None
     else:
         run_cap = opts.max_reads
 
-    gap_open_before = store.get_meta("gap_open") == "1"
-    saved_token = store.get_meta("incomplete_next_token") or None
-    resuming_token = bool(
-        gap_open_before
-        and saved_token
-        and not opts.full
-        and not opts.seed
-        and not is_baseline_limit
+    # Small baseline protection: if DB has fewer anchored bookmarks than STOP_AFTER_KNOWN,
+    # stop once all anchored bookmarks have been matched instead of pulling ancient history.
+    anchored_count = store.count_anchored_bookmarks()
+    effective_stop = (
+        min(opts.stop_after_known, anchored_count) if anchored_count > 0 else opts.stop_after_known
     )
 
     pagination_token: str | None = saved_token if resuming_token else None
@@ -132,9 +149,17 @@ def run_sync(
     reads_used = 0
     new_ids: list[str] = []
     consecutive_known_anchored = 0
+    consecutive_empty_pages = 0
     page_index = 0
     complete = False
     next_token_to_save: str | None = pagination_token
+
+    def _save_gap_state() -> None:
+        store.set_meta("gap_open", "1")
+        store.set_meta("incomplete_next_token", next_token_to_save or "")
+        store.set_meta("incomplete_next_seq", str(seq_cursor))
+        store.set_meta("incomplete_initial_state", initial_state)
+        store.set_meta("incomplete_mode", active_mode)
 
     try:
         while True:
@@ -148,7 +173,6 @@ def run_sync(
             else:
                 run_remaining = daily_remaining
 
-            # Small first page only for regular non-resumed incremental syncs
             if (
                 page_index == 0
                 and not resuming_token
@@ -173,7 +197,6 @@ def run_sync(
                 )
             except InvalidPaginationTokenError:
                 if resuming_token and pagination_token is not None:
-                    # Saved resume token expired: fall back cleanly to scanning from top.
                     resuming_token = False
                     pagination_token = None
                     next_token_to_save = None
@@ -188,6 +211,11 @@ def run_sync(
                 daily_used = store.increment_daily_reads(today, page.raw_count)
 
             hit_stop_boundary = False
+            if not page.bookmarks:
+                consecutive_empty_pages += 1
+            else:
+                consecutive_empty_pages = 0
+
             for bm in page.bookmarks:
                 bm_with_seq = bm.model_copy(update={"sync_seq": seq_cursor})
                 inserted, was_anchored = store.upsert_bookmark(
@@ -203,20 +231,23 @@ def run_sync(
                     existing = store.get_bookmark(bm.id)
                     if existing is not None and not was_anchored:
                         seq_cursor = min(seq_cursor, existing.sync_seq - 1)
-                    if was_anchored and not opts.full and not opts.seed:
+                    if was_anchored and not ignore_anchored_stop:
                         consecutive_known_anchored += 1
-                        if consecutive_known_anchored >= opts.stop_after_known:
+                        if consecutive_known_anchored >= effective_stop:
                             hit_stop_boundary = True
                             break
 
             pagination_token = page.next_token
             next_token_to_save = pagination_token
 
-            if hit_stop_boundary or pagination_token is None or not page.bookmarks:
+            if hit_stop_boundary or pagination_token is None:
                 complete = True
                 break
 
-            # Baseline --limit N is intentionally anchored once N items have been fetched
+            if consecutive_empty_pages >= _MAX_CONSECUTIVE_EMPTY_PAGES:
+                # Defensive exit if X returns endless empty pages with tokens; keep gap open.
+                break
+
             if is_baseline_limit and reads_used >= (opts.limit or 0):
                 complete = True
                 break
@@ -225,16 +256,12 @@ def run_sync(
         store.set_meta("last_402_at", now)
         store.set_meta("last_sync_at", now)
         if reads_used > 0 or gap_open_before:
-            store.set_meta("gap_open", "1")
-            store.set_meta("incomplete_next_token", next_token_to_save or "")
-            store.set_meta("incomplete_next_seq", str(seq_cursor))
+            _save_gap_state()
         raise
     except (RateLimitedError, TransientError):
         store.set_meta("last_sync_at", now)
         if reads_used > 0 or gap_open_before:
-            store.set_meta("gap_open", "1")
-            store.set_meta("incomplete_next_token", next_token_to_save or "")
-            store.set_meta("incomplete_next_seq", str(seq_cursor))
+            _save_gap_state()
         raise
 
     store.set_meta("last_sync_at", now)
@@ -242,9 +269,7 @@ def run_sync(
         store.anchor_all_and_close_gap(now)
         gap_open = False
     else:
-        store.set_meta("gap_open", "1")
-        store.set_meta("incomplete_next_token", next_token_to_save or "")
-        store.set_meta("incomplete_next_seq", str(seq_cursor))
+        _save_gap_state()
         gap_open = True
 
     return SyncResult(
