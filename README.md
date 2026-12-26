@@ -9,8 +9,7 @@ You save posts "for later" and never go back. `xbd` syncs your own X bookmarks i
 - **Automated digests** (`xbd digest`, `xbd send`, `xbd run` for cron / Docker) with any configurable OpenAI-compatible LLM, optional SSRF-safe article reader, and resumable at-least-once delivery to Telegram, a file, or stdout.
 
 > **Status: `v0.3` + integrations ready** (core archive + gap-free sync + FTS5 + CLI `--json` + strictly read-only MCP server + optional LLM digest & Telegram/file/stdout delivery + Claude/Hermes/Docker/cron integrations + CI).
-> See [`docs/X_API_SETUP.md`](docs/X_API_SETUP.md) for X Developer Portal setup, [`docs/PLAN.md`](docs/PLAN.md) for the roadmap, and
-> [`docs/superpowers/specs/2026-11-30-x-bookmark-digest-design.md`](docs/superpowers/specs/2026-11-30-x-bookmark-digest-design.md) for the full specification.
+> See [`docs/X_API_SETUP.md`](docs/X_API_SETUP.md) for X Developer Portal setup and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for design, guarantees and the JSON contract.
 
 ## Quickstart (BYOK)
 
