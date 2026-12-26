@@ -1,4 +1,4 @@
-"""SQLite + FTS5 archive & digest store (schema_version = 2 with automatic v1 -> v2 migration)."""
+"""SQLite + FTS5 archive & digest store (schema_version = 3, older ones migrate automatically)."""
 
 from __future__ import annotations
 
@@ -25,9 +25,10 @@ from x_bookmark_digest.models import (
     ReferencedTweetRef,
     SortMode,
     UserState,
+    unescape_x_text,
 )
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 _L_STROKE_TABLE = str.maketrans({"ł": "l", "Ł": "L"})
 _SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 
@@ -174,6 +175,12 @@ def _media_alt_for_fts(media: Sequence[MediaItem]) -> str:
     return " ".join(m.alt_text for m in media if m.alt_text)
 
 
+def _unescape_embedded(tweet: EmbeddedTweet | None) -> EmbeddedTweet | None:
+    if tweet is None:
+        return None
+    return tweet.model_copy(update={"text": unescape_x_text(tweet.text)})
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -251,6 +258,8 @@ class SqliteStore:
             )
         if version < 2:
             self._migrate_v1_to_v2()
+        if version < 3:
+            self._migrate_v2_to_v3()
 
     def _migrate_v1_to_v2(self) -> None:
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(bookmarks)").fetchall()}
@@ -294,6 +303,44 @@ class SqliteStore:
             self._conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES ('digest_activated_at', ?)",
                 (_utc_now(),),
+            )
+
+    def _migrate_v2_to_v3(self) -> None:
+        """Decode HTML entities stored by older versions and re-index the affected rows."""
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            # Re-check under the write lock: decoding twice would corrupt text.
+            ver_row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if ver_row is not None and int(ver_row["value"]) >= 3:
+                return
+            for row in self._conn.execute("SELECT * FROM bookmarks").fetchall():
+                bm = self._row_to_bookmark(row)
+                fixed = bm.model_copy(
+                    update={
+                        "text": unescape_x_text(bm.text),
+                        "quoted": _unescape_embedded(bm.quoted),
+                        "replied_to": _unescape_embedded(bm.replied_to),
+                    }
+                )
+                if fixed == bm:
+                    continue
+                self._conn.execute(
+                    "UPDATE bookmarks SET text = ?, quoted_json = ?, replied_to_json = ? "
+                    "WHERE id = ?",
+                    (
+                        fixed.text,
+                        fixed.quoted.model_dump_json() if fixed.quoted else None,
+                        fixed.replied_to.model_dump_json() if fixed.replied_to else None,
+                        fixed.id,
+                    ),
+                )
+                self._conn.execute("DELETE FROM bookmarks_fts WHERE bookmark_id = ?", (fixed.id,))
+                self._insert_fts_row(fixed)
+            self._conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', '3') "
+                "ON CONFLICT(key) DO UPDATE SET value = '3'"
             )
 
     def _insert_fts_row(self, bookmark: Bookmark) -> None:

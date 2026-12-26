@@ -38,6 +38,11 @@ class ReferencedTweetRef(BaseModel):
     id: str
 
 
+def unescape_x_text(text: str) -> str:
+    """Decode the three HTML entities X API puts in post text (`&amp;` last: one pass only)."""
+    return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
 class EmbeddedTweet(BaseModel):
     id: str
     url: str

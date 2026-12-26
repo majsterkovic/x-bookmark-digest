@@ -372,7 +372,13 @@ def cmd_sync(
         bool, typer.Option("--full", help="Import full available bookmark history.")
     ] = False,
     limit: Annotated[
-        int | None, typer.Option("--limit", min=1, help="Import newest N as baseline.")
+        int | None,
+        typer.Option(
+            "--limit",
+            min=1,
+            help="First import: fetch the newest N. On a non-empty archive it only caps reads "
+            "and does not reach older bookmarks (use --full for those).",
+        ),
     ] = None,
     seed: Annotated[bool, typer.Option("--seed", help="Mark imported baseline as read.")] = False,
     max_reads: Annotated[
@@ -923,7 +929,8 @@ def cmd_run(
     ] = False,
     full: Annotated[bool, typer.Option("--full", help="Initial full import mode.")] = False,
     limit: Annotated[
-        int | None, typer.Option("--limit", min=1, help="Initial baseline limit.")
+        int | None,
+        typer.Option("--limit", min=1, help="Newest N on first import; later only a read cap."),
     ] = None,
     seed: Annotated[bool, typer.Option("--seed", help="Mark imported baseline as read.")] = False,
     max_reads: Annotated[int | None, typer.Option("--max-reads", min=1)] = None,

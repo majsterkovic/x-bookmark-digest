@@ -30,6 +30,7 @@ from x_bookmark_digest.models import (
     EmbeddedTweet,
     MediaItem,
     ReferencedTweetRef,
+    unescape_x_text,
 )
 from x_bookmark_digest.redact import redact_secrets
 
@@ -119,8 +120,8 @@ def build_oauth1_header(
 def _extract_text(tweet: dict[str, Any]) -> str:
     note = tweet.get("note_tweet")
     if isinstance(note, dict) and note.get("text"):
-        return str(note["text"])
-    return str(tweet.get("text", ""))
+        return unescape_x_text(str(note["text"]))
+    return unescape_x_text(str(tweet.get("text", "")))
 
 
 def _extract_links(tweet: dict[str, Any], tweet_id: str) -> list[str]:

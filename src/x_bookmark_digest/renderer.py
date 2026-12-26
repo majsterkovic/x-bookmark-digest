@@ -11,6 +11,52 @@ _PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
 _MAX_RENDER_SUMMARY = 800
 _MAX_RENDER_WHY = 300
 
+_LABELS_EN = {
+    "title": "X Bookmarks Digest",
+    "counts": "{done} summarised",
+    "counts_skipped": "{done} summarised, {skipped} unprocessed",
+    "top": "Top",
+    "more": "More",
+    "why": "Why",
+    "tags": "Tags",
+    "open": "Open on X",
+    "unprocessed": "Unprocessed",
+    "quotes": "quotes @{user}",
+    "reply": "reply to @{user}",
+    "media": "{n} media",
+    "high": "HIGH",
+    "medium": "MEDIUM",
+    "low": "LOW",
+}
+_LABELS_PL = {
+    "title": "Przegląd zakładek z X",
+    "counts": "podsumowane: {done}",
+    "counts_skipped": "podsumowane: {done}, nieprzetworzone: {skipped}",
+    "top": "Najważniejsze",
+    "more": "Pozostałe",
+    "why": "Dlaczego ważne",
+    "tags": "Tagi",
+    "open": "Otwórz na X",
+    "unprocessed": "Nieprzetworzone",
+    "quotes": "cytuje @{user}",
+    "reply": "odpowiedź do @{user}",
+    "media": "media: {n}",
+    "high": "WYSOKI",
+    "medium": "ŚREDNI",
+    "low": "NISKI",
+}
+
+
+def _labels(language: str) -> dict[str, str]:
+    """Digest labels: Polish for `pl*`/`polish`/`polski`, English for any other language."""
+    is_polish = language.strip().lower().startswith(("pl", "polish", "polski"))
+    return _LABELS_PL if is_polish else _LABELS_EN
+
+
+def _counts(labels: Mapping[str, str], done: int, skipped: int) -> str:
+    template = labels["counts_skipped" if skipped else "counts"]
+    return f"({template.format(done=done, skipped=skipped)})"
+
 
 def _clamp(text: str, limit: int) -> str:
     cleaned = " ".join(text.split())
@@ -65,16 +111,16 @@ def _pack_blocks(blocks: Sequence[str], *, max_len: int) -> list[str]:
     return chunks or [""]
 
 
-def _bookmark_context_note(bm: Bookmark | None) -> str:
+def _bookmark_context_note(bm: Bookmark | None, labels: Mapping[str, str]) -> str:
     if bm is None:
         return ""
     notes: list[str] = []
     if bm.quoted:
-        notes.append(f"quotes @{bm.quoted.author.username}")
+        notes.append(labels["quotes"].format(user=bm.quoted.author.username))
     if bm.replied_to:
-        notes.append(f"reply to @{bm.replied_to.author.username}")
+        notes.append(labels["reply"].format(user=bm.replied_to.author.username))
     if bm.media:
-        notes.append(f"{len(bm.media)} media")
+        notes.append(labels["media"].format(n=len(bm.media)))
     return f" [{', '.join(notes)}]" if notes else ""
 
 
@@ -91,46 +137,43 @@ def render_telegram_html(
 
     Text is clamped BEFORE HTML wrapping so tags are never sliced mid-element.
     """
+    labels = _labels(language)
     ordered = sort_entries(entries, bookmarks)
     top, rest = split_top_and_rest(ordered, top_n=top_n)
 
-    header = (
-        f"<b>X Bookmarks Digest</b> ({len(ordered)} summarised"
-        + (f", {len(skipped)} unprocessed" if skipped else "")
-        + ")"
-    )
+    header = f"<b>{labels['title']}</b> {_counts(labels, len(ordered), len(skipped))}"
     blocks: list[str] = [header]
 
     if top:
-        blocks.append("<b>Top</b>")
+        blocks.append(f"<b>{labels['top']}</b>")
         for entry in top:
             bm = bookmarks.get(entry.bookmark_id)
             author = f"@{bm.author.username}" if bm else entry.bookmark_id
             url = bm.url if bm else f"https://x.com/i/web/status/{entry.bookmark_id}"
-            ctx = html.escape(_bookmark_context_note(bm))
+            ctx = html.escape(_bookmark_context_note(bm, labels))
             tags = " ".join(f"#{html.escape(_clamp(t.lstrip('#'), 40))}" for t in entry.tags[:3])
             tag_line = f"\n<i>{tags}</i>" if tags else ""
             summary_html = html.escape(_clamp(entry.summary, _MAX_RENDER_SUMMARY))
             why_html = html.escape(_clamp(entry.why_it_matters, _MAX_RENDER_WHY))
             block = (
-                f"<b>[{html.escape(entry.priority.upper())}] {html.escape(author)}</b>{ctx}\n"
+                f"<b>[{labels[entry.priority]}] {html.escape(author)}</b>{ctx}\n"
                 f"{summary_html}\n"
-                f"<i>Why:</i> {why_html}{tag_line}\n"
-                f'<a href="{html.escape(url, quote=True)}">Open on X</a>'
+                f"<i>{labels['why']}:</i> {why_html}{tag_line}\n"
+                f'<a href="{html.escape(url, quote=True)}">{labels["open"]}</a>'
             )
             if len(block) > max_len:
                 # Re-clamp summary tightly before wrapping so HTML tags stay balanced
                 budget = max(100, max_len - 400)
                 summary_html = html.escape(_clamp(entry.summary, budget))
                 block = (
-                    f"<b>[{html.escape(entry.priority.upper())}] {html.escape(author)}</b>{ctx}\n"
+                    f"<b>[{labels[entry.priority]}] {html.escape(author)}</b>{ctx}\n"
                     f"{summary_html}\n"
-                    f'<a href="{html.escape(url, quote=True)}">Open on X</a>'
+                    f'<a href="{html.escape(url, quote=True)}">{labels["open"]}</a>'
                 )
             blocks.append(block)
 
     if rest:
-        blocks.append("<b>More</b>")
+        blocks.append(f"<b>{labels['more']}</b>")
         for entry in rest:
             bm = bookmarks.get(entry.bookmark_id)
             author = f"@{bm.author.username}" if bm else entry.bookmark_id
@@ -142,8 +185,7 @@ def render_telegram_html(
             )
 
     if skipped:
-        unproc_title = "Nieprzetworzone" if language.lower().startswith("pl") else "Unprocessed"
-        blocks.append(f"<b>{unproc_title}</b>")
+        blocks.append(f"<b>{labels['unprocessed']}</b>")
         for bm, err in skipped:
             blocks.append(
                 f'• <a href="{html.escape(bm.url, quote=True)}">'
@@ -163,35 +205,35 @@ def render_markdown(
     language: str = "en",
 ) -> list[str]:
     """Render digest as a single Markdown document."""
+    labels = _labels(language)
     ordered = sort_entries(entries, bookmarks)
     top, rest = split_top_and_rest(ordered, top_n=top_n)
 
     lines = [
-        f"# X Bookmarks Digest ({len(ordered)} summarised"
-        + (f", {len(skipped)} unprocessed" if skipped else "")
-        + ")",
+        f"# {labels['title']} {_counts(labels, len(ordered), len(skipped))}",
         "",
     ]
 
     if top:
-        lines.append("## Top")
+        lines.append(f"## {labels['top']}")
         lines.append("")
         for entry in top:
             bm = bookmarks.get(entry.bookmark_id)
             author = f"@{bm.author.username}" if bm else entry.bookmark_id
             url = bm.url if bm else f"https://x.com/i/web/status/{entry.bookmark_id}"
-            ctx = _bookmark_context_note(bm)
+            ctx = _bookmark_context_note(bm, labels)
             tags = " ".join(f"#{t.lstrip('#')}" for t in entry.tags[:3])
-            lines.append(f"### [{entry.priority.upper()}] {author}{ctx}")
+            lines.append(f"### [{labels[entry.priority]}] {author}{ctx}")
             lines.append(_safe_md(_clamp(entry.summary, _MAX_RENDER_SUMMARY)))
-            lines.append(f"- **Why:** {_safe_md(_clamp(entry.why_it_matters, _MAX_RENDER_WHY))}")
+            why = _safe_md(_clamp(entry.why_it_matters, _MAX_RENDER_WHY))
+            lines.append(f"- **{labels['why']}:** {why}")
             if tags:
-                lines.append(f"- **Tags:** {tags}")
+                lines.append(f"- **{labels['tags']}:** {tags}")
             lines.append(f"- **Link:** {url}")
             lines.append("")
 
     if rest:
-        lines.append("## More")
+        lines.append(f"## {labels['more']}")
         lines.append("")
         for entry in rest:
             bm = bookmarks.get(entry.bookmark_id)
@@ -201,8 +243,7 @@ def render_markdown(
         lines.append("")
 
     if skipped:
-        unproc_title = "Nieprzetworzone" if language.lower().startswith("pl") else "Unprocessed"
-        lines.append(f"## {unproc_title}")
+        lines.append(f"## {labels['unprocessed']}")
         lines.append("")
         for bm, err in skipped:
             lines.append(f"- @{bm.author.username} ({bm.url}) — {_safe_md(_clamp(err, 140))}")
@@ -220,13 +261,12 @@ def render_text(
     language: str = "en",
 ) -> list[str]:
     """Render digest as clean plain text."""
+    labels = _labels(language)
     ordered = sort_entries(entries, bookmarks)
     top, rest = split_top_and_rest(ordered, top_n=top_n)
 
     lines = [
-        f"X Bookmarks Digest ({len(ordered)} summarised"
-        + (f", {len(skipped)} unprocessed" if skipped else "")
-        + ")",
+        f"{labels['title']} {_counts(labels, len(ordered), len(skipped))}",
         "=" * 40,
         "",
     ]
@@ -235,14 +275,14 @@ def render_text(
         bm = bookmarks.get(entry.bookmark_id)
         author = f"@{bm.author.username}" if bm else entry.bookmark_id
         url = bm.url if bm else f"https://x.com/i/web/status/{entry.bookmark_id}"
-        lines.append(f"[{entry.priority.upper()}] {author}{_bookmark_context_note(bm)}")
+        lines.append(f"[{labels[entry.priority]}] {author}{_bookmark_context_note(bm, labels)}")
         lines.append(_clamp(entry.summary, _MAX_RENDER_SUMMARY))
-        lines.append(f"Why: {_clamp(entry.why_it_matters, _MAX_RENDER_WHY)}")
+        lines.append(f"{labels['why']}: {_clamp(entry.why_it_matters, _MAX_RENDER_WHY)}")
         lines.append(f"Link: {url}")
         lines.append("")
 
     if rest:
-        lines.append("More:")
+        lines.append(f"{labels['more']}:")
         for entry in rest:
             bm = bookmarks.get(entry.bookmark_id)
             author = f"@{bm.author.username}" if bm else entry.bookmark_id
@@ -251,8 +291,7 @@ def render_text(
         lines.append("")
 
     if skipped:
-        unproc_title = "Nieprzetworzone" if language.lower().startswith("pl") else "Unprocessed"
-        lines.append(f"{unproc_title}:")
+        lines.append(f"{labels['unprocessed']}:")
         for bm, err in skipped:
             lines.append(f"- @{bm.author.username} ({bm.url}) — {_clamp(err, 140)}")
         lines.append("")

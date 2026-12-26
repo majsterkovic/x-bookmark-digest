@@ -87,7 +87,7 @@ def test_v02_config_stays_optional_and_redacts_llm_and_telegram_secrets(tmp_path
     assert DeliveryError("tg fail").exit_code == 7
 
 
-def test_v1_database_migrates_cleanly_to_v2_and_preserves_fts(tmp_path: Path) -> None:
+def test_v1_database_migrates_cleanly_to_current_and_preserves_fts(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy_v1.db"
     # Build a genuine v1 schema database manually
     conn = sqlite3.connect(str(db_path))
@@ -121,7 +121,7 @@ def test_v1_database_migrates_cleanly_to_v2_and_preserves_fts(tmp_path: Path) ->
     conn.close()
 
     with SqliteStore(db_path) as store:
-        assert store.get_meta("schema_version") == "2"
+        assert store.get_meta("schema_version") == "3"
         bm = store.get_bookmark("old1")
         assert bm is not None
         assert bm.read_depth == "partial"
